@@ -96,6 +96,7 @@ which Windows Setup installs on its own, and refuses to start an arm64 build wit
 | `WTL_CPU` | `host,hv_*` on KVM, `max` otherwise | the `-cpu` value |
 | `WTL_CPUS` | 2 | vCPUs when a machine sets none |
 | `WTL_NIC` | `e1000` | NIC model |
+| `WTL_LAN` | `mcast` (`hub` on Windows) | the lab LAN: a multicast group, or `wtl`'s LAN hub over loopback TCP ([The network](#the-network)); `mcast` does not work on Windows |
 | `WTL_QMP` | `unix` (`tcp` on Windows) | QEMU monitor transport |
 | `WTL_OVMF_CODE`, `WTL_OVMF_VARS` | the first found: `/usr/share/OVMF/OVMF_{CODE,VARS}_4M.fd`, ..., Homebrew's `edk2-x86_64-code.fd` / `edk2-i386-vars.fd` | x64 UEFI firmware |
 | `WTL_AAVMF_CODE`, `WTL_AAVMF_VARS` | the first found: `/usr/share/AAVMF/AAVMF_{CODE,VARS}.fd`, ..., Homebrew's `edk2-aarch64-code.fd` / `edk2-arm-vars.fd` | arm64 UEFI firmware |
@@ -147,7 +148,7 @@ Update rounds, then installs the agent autostart (HKLM Run `WTL-Agent` -> `C:\WT
 A lab with one `role: "dc"` machine is an **AD lab**: that machine becomes the DC of a new
 forest, the others join it, `users` are domain users. A lab without one is a **workgroup**:
 no domain, `users` are local accounts on every machine. One workgroup machine needs no lab
-LAN (it gets only QEMU user-mode NAT); every other lab has the multicast LAN below.
+LAN (it gets only QEMU user-mode NAT); every other lab has the lab LAN below.
 
 The run file's `lab` is a name (`labs/<name>.json` in the home, else the built-in lab) or a
 path relative to the run file. The lab's **state name** (`<state_dir>/<name>/`, VM names
@@ -357,13 +358,30 @@ steps and steps as another user. They talk through files: `C:\WTL\svc\<id>.req.j
 
 ## The network
 
-With a `network`, every machine of a lab has a second NIC on one private LAN: QEMU `-netdev
-dgram` on the UDP multicast group 239.77.30.1 (administratively scoped, never routed off the
-host), port `network.lan_port`, local address 127.0.0.1. Any number of VMs join it without
-root; labs are kept apart by their ports. MAC `52:54:00:4c:41:<10+i>`, static IPs from the
-lab file. In an AD lab the DC is the DNS server of every NIC and has no other NIC (no
-internet); every other machine also has QEMU user-mode NAT for internet access. A single
-workgroup machine without `network` has only the NAT NIC.
+With a `network`, every machine of a lab has a second NIC on one private LAN. MAC
+`52:54:00:4c:41:<10+i>`, static IPs from the lab file. In an AD lab the DC is the DNS server
+of every NIC and has no other NIC (no internet); every other machine also has QEMU user-mode
+NAT for internet access. A single workgroup machine without `network` has only the NAT NIC.
+
+The LAN is one of two kinds, by `WTL_LAN`; either way any number of machines share it, and
+labs are kept apart by their `network.lan_port`:
+
+- **mcast** (Linux, macOS; `-netdev dgram`): every VM joins UDP multicast group 239.77.30.1
+  (administratively scoped, never routed off the host), port `network.lan_port`, local
+  address 127.0.0.1. No root and no process of `wtl`'s.
+- **hub** (Windows; `-netdev stream`): QEMU for Windows binds its socket to the multicast
+  address itself, which Windows refuses (`can't bind ip=239.77.30.1 to socket`). So each VM
+  connects over loopback TCP to `127.0.0.1:<lan_port>`, where the lab's **LAN hub** listens:
+  `wtl tool lan-hub --port <lan_port>` (`src/lanhub.rs`), a background process that sends every
+  Ethernet frame it gets from one VM to all the others, as the multicast group does. Frames
+  are QEMU's stream format (4-byte big-endian length, then the frame); a VM that does not
+  take its frames now (NIC not up yet, VM paused) loses them, as on a switch port, and the
+  hub never waits on it. `wtl` starts the hub before a lab's VMs (`lan-hub.pid` = pid and
+  port, `lan-hub.log` in the lab's state folder; on Windows it runs as a copy of `wtl`,
+  `lan-hub.exe`, so `wtl` itself can still be replaced while a lab is up), and stops it when
+  the lab's VMs are off (`stop`, `restore`, `rm`, the end of a 0-state build). Left with no
+  VM connected it exits by itself after 10 minutes. A VM whose QEMU starts again (a WHPX
+  reboot) just connects again; the others keep their connections.
 
 ## Serial protocol (guest -> host)
 

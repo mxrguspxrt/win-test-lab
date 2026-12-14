@@ -10,10 +10,10 @@
 //! wtl build-image OS ...      install Windows into a base image (what `run` does for a
 //!                             missing one)
 //! wtl schema [DIR]            write the JSON Schema of the lab and run files
-//! wtl tool mkiso|qmp|serialwait|outputs ...   the building blocks, for debugging
+//! wtl tool mkiso|qmp|serialwait|outputs|lan-hub ...   the building blocks, for debugging
 //! ```
 
-use crate::{lab, mkiso, outputs, qmp, schema, serialwait};
+use crate::{lab, lanhub, mkiso, outputs, qmp, schema, serialwait};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -44,6 +44,7 @@ enum Tool {
     Qmp(qmp::Cli),
     Serialwait(serialwait::Cli),
     Outputs(outputs::Cli),
+    LanHub(lanhub::Cli),
 }
 
 /// Print a clap error / help and exit: help and --version exit 0; a usage error exits 2
@@ -92,6 +93,7 @@ pub fn main() -> ! {
         Top::Tool(Tool::Qmp(a)) => qmp::cli(a),
         Top::Tool(Tool::Serialwait(a)) => serialwait::cli(a),
         Top::Tool(Tool::Outputs(a)) => report("outputs", outputs::cli(a)),
+        Top::Tool(Tool::LanHub(a)) => report("lan-hub", lanhub::cli(a)),
     };
     std::process::exit(code);
 }

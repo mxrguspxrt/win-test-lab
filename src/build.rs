@@ -49,12 +49,11 @@ fn catalog_iso(home_dir: &Path, key: &str) -> Option<String> {
         .map(|(_, v)| v.to_string())
 }
 
-/// The ISO for OS: its images-list.conf entry if that ISO's image 1 has the OS's build and
-/// CPU, else the newest ISO in ISO_DIR that does. (x64 and arm64 Windows 11 share a build
-/// number, so the CPU decides between them.)
+/// The ISO for OS: its images-list.conf entry if that ISO serves the OS (one of its builds, its
+/// CPU and installation type: `OsInfo::served_by`), else the newest ISO in ISO_DIR that does.
+/// (x64 and arm64 Windows 11 share a build number, so the CPU decides between them.)
 pub fn find_iso(home: &Home, iso_dir: &Path, os: &OsInfo) -> Option<PathBuf> {
-    let want_build: u32 = os.build.parse().ok()?;
-    let fits = |p: &Path| matches!(winiso::iso_build_arch(p), Ok((b, a)) if b == want_build && a == os.arch);
+    let fits = |p: &Path| winiso::Media::open(p).and_then(|mut m| m.images()).is_ok_and(|imgs| os.served_by(&imgs));
     if let Some(c) = catalog_iso(&home.dir, &os.key) {
         let p = if Path::new(&c).is_absolute() { PathBuf::from(&c) } else { iso_dir.join(&c) };
         if p.is_file() && fits(&p) {

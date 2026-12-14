@@ -96,10 +96,11 @@ timeout, so it fits in a script or CI.
 
 ## Tested
 
-Every lab that comes with `wtl` passes on real VMs: on Linux with KVM (AMD Ryzen), and Windows
-11 on Arm on an Apple Silicon Mac. Each one was installed from Microsoft's own installer, built
-into its 0 state and then run from it: the bundled smoke test (a setup script as SYSTEM, then a
-program as the logged-on user), and in `pki` also its certificates, DHCP and IIS.
+Every lab that comes with `wtl` passes on real VMs: on Linux with KVM (AMD Ryzen), on Windows
+11 (AMD Threadripper) with WHPX, and Windows 11 on Arm on an Apple Silicon Mac. Each one was
+installed from Microsoft's own installer, built into its 0 state and then run from it: the
+bundled smoke test (a setup script as SYSTEM, then a program as the logged-on user), and in
+`pki` also its certificates, DHCP and IIS.
 
 | Windows | one machine | in an Active Directory domain | also tested |
 |---------|-------------|-------------------------------|-------------|
@@ -109,9 +110,9 @@ program as the logged-on user), and in `pki` also its certificates, DHCP and IIS
 | Server 2016 | `single-2016` | `2016`; members in `pki` and `school` | |
 | Server 2019 | `single-2019` | `2019`; DC of `pki`, `school`, `win10`, `win11`; member in `mixed` | environments side by side, `--rename` of DC and member |
 | Server 2022 | `single-2022` | | environments |
-| Server 2025 | `single-2025` | | |
+| Server 2025 | `single-2025` | DC of `ad-2025-win11` | Windows host (WHPX) |
 | Windows 10 | `single-win10` | `win10` | |
-| Windows 11 | `single-win11` | `win11` | virtual machines inside it, hardware-accelerated |
+| Windows 11 | `single-win11` | `win11`; member of `ad-2025-win11` | virtual machines inside it, hardware-accelerated; Windows host (WHPX) |
 | Windows 11 on Arm | `single-win11-arm64` (Mac) | | x64 programs, translated by Windows |
 
 ## Lab files and run files
@@ -234,7 +235,7 @@ can test:
 |------|---------|-----|
 | **Linux** (x64) | all of them | KVM. Tested. |
 | **macOS** (Apple Silicon) | **Windows 11 on Arm only** | Apple's hypervisor. Tested. |
-| **Windows** (x64) | all but Server 2003 R2 and 2008 R2 (they need libguestfs, Linux only) | Windows Hypervisor Platform. Tested with Server 2025 on Windows 11 (QEMU 11.1): its image and `single-2025`. Each reboot starts a fresh QEMU ([SPEC.md](https://github.com/mxrguspxrt/win-test-lab/blob/main/SPEC.md#cpus-and-acceleration)). |
+| **Windows** (x64) | all but Server 2003 R2 and 2008 R2 (they need libguestfs, Linux only) | Windows Hypervisor Platform. Tested on Windows 11 (QEMU 11.1): `single-2025`, and an AD lab of a Server 2025 DC and two Windows 11 members. Each reboot starts a fresh QEMU ([SPEC.md](https://github.com/mxrguspxrt/win-test-lab/blob/main/SPEC.md#cpus-and-acceleration)). QEMU for Windows has no multicast, so a lab's machines share their LAN through a small hub `wtl` runs ([SPEC.md](https://github.com/mxrguspxrt/win-test-lab/blob/main/SPEC.md#the-network)). |
 
 An Apple Silicon Mac has an Arm CPU, and the only Windows with an Arm64 installer is Windows 11.
 Any x64 Windows would be emulated there, much too slowly (a Server 2025 install took 73

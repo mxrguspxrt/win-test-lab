@@ -62,7 +62,8 @@ Read [SPEC.md](../SPEC.md) for the design and [docs/CONFIG.md](CONFIG.md) for th
 - **Only the agent writes COM1.** The SYSTEM worker (`labsvc.ps1`) answers through files under
   `C:\WTL\svc`; output reaches the host as `OUTPUT` events sent by the agent's session.
 - **No root and no Samba on the host.** Host folders reach the guests as read-only ISOs
-  written by `src/mkiso.rs`; the lab LAN is QEMU `-netdev dgram` multicast on loopback.
+  written by `src/mkiso.rs`; the lab LAN is QEMU `-netdev dgram` multicast on loopback (on
+  Windows, where QEMU has no multicast, `-netdev stream` to `wtl`'s LAN hub, `src/lanhub.rs`).
 - **Keep the formats strict.** `labdef.rs` uses `deny_unknown_fields` and validates before
   anything boots. A new field needs: the struct field with a doc comment (it becomes the
   schema description), validation in `resolve()`, `cargo run -- schema` to regenerate

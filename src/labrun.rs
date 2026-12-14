@@ -1,8 +1,9 @@
 //! The lab runner: a lab (`labs/<name>.json`) and a run config (`<app>.json`), see
 //! [`crate::labdef`]. [`crate::lab`] is its command line.
 //!
-//! A lab is one DC plus one or more domain-joined members, all on one private multicast LAN
-//! (`-netdev dgram`, which joins N VMs with no root). It is built once into a frozen 0 state
+//! A lab is one DC plus one or more domain-joined members, all on one private LAN (a multicast
+//! group, `-netdev dgram`, which joins N VMs with no root; on Windows `wtl`'s own hub, see
+//! [`crate::lanhub`]). It is built once into a frozen 0 state
 //! (`<state_dir>/<lab>/<machine>-0.qcow2`, see [`crate::home`]) and every run starts from
 //! throwaway overlays on top.
 //!
@@ -22,7 +23,7 @@ use crate::oslist::{self, OsInfo};
 use crate::qemu::{self, Arch, Env, Lan, Opts};
 use crate::qmp::{Addr, Qmp};
 use crate::serialwait::{Outcome, Wait};
-use crate::{mkiso, outputs, pyjson, sys, util};
+use crate::{lanhub, mkiso, outputs, pyjson, sys, util};
 use anyhow::{anyhow, bail, Context, Result};
 use indexmap::IndexMap;
 use serde::Serialize;
@@ -506,6 +507,8 @@ pub fn remove_env(name: &str) -> i32 {
             Ok(None) => {}
             Err(e) => warn(&format!("{:#}; deleting it without stopping its VMs", e)),
         }
+        // its LAN hub, if any, holds its log in the folder (Windows cannot delete an open file)
+        lanhub::stop(&state);
         std::fs::remove_dir_all(&state).with_context(|| format!("cannot delete {}", state.display()))?;
         envs::gc_frozen(&home, &home.state_dir.join(f.parent()));
         ok(&format!("environment {} deleted (lab {} and its other environments untouched)", name, f.lab));
@@ -953,6 +956,8 @@ impl MultiLab {
             }
             let _ = std::fs::remove_file(self.st(&format!("{}.pid", vm)));
         }
+        // every VM is off: the lab's LAN hub (WTL_LAN=hub) has nobody left to serve
+        lanhub::stop(&self.state);
         Ok(())
     }
 
@@ -1793,6 +1798,11 @@ impl MultiLab {
             o.vnc = Some(pick_vnc_display().context("no free VNC display (ports 5900-5999 all in use)")?);
         }
         let argv = qemu::command(&self.env, &o)?;
+        // where QEMU has no multicast (Windows), the VMs meet at the lab's hub: up before QEMU
+        // connects to it
+        if let (Some(n), true) = (&self.lab.network, self.env.lan_hub) {
+            lanhub::ensure(&self.state, n.lan_port).context("lab LAN")?;
+        }
         let pid = qemu::start(&argv, &self.st(&format!("{}.qemu.log", vm.name)))
             .with_context(|| format!("qemu ({}) failed to start", vm.name))?;
         write_file(&self.st(&format!("{}.pid", vm.name)), format!("{}\n", pid))?;
@@ -1824,6 +1834,7 @@ impl MultiLab {
             }
         }
         let (disk, cds) = self.media.get(name).cloned().ok_or_else(|| anyhow!("{} was not started by this command", name))?;
+        // on the hub LAN (Windows) the others stay connected: a fresh QEMU just joins the hub again
         self.start_vm(self.vm(name), disk, cds, false)
     }
 
@@ -1865,7 +1876,7 @@ impl MultiLab {
         self.media.insert(name.to_string(), (disk.clone(), cds.clone()));
         self.start_vm(&self.vms[vm_idx], disk, cds, true)?;
         if first {
-            self.settle(1.0)?; // let the DC's multicast endpoint come up first
+            self.settle(1.0)?; // let the DC's LAN endpoint come up first
         }
         Ok(())
     }
@@ -1885,6 +1896,7 @@ impl MultiLab {
             let _ = std::fs::remove_file(self.st(&format!("{}.pid", vm)));
             let _ = std::fs::remove_file(self.st(&format!("{}.iso", vm)));
         }
+        lanhub::stop(&self.state);
         Ok(())
     }
 

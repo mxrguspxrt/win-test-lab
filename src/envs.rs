@@ -221,12 +221,17 @@ pub fn check_note(note: &str) -> Result<()> {
     Ok(())
 }
 
-/// A lab LAN port no lab and no environment in this home uses, and that is free right now.
+/// A lab LAN port no lab and no environment in this home uses, and that is free right now (for
+/// UDP, the multicast LAN, and TCP, the LAN hub of WTL_LAN=hub).
 pub fn pick_lan_port(home: &Home, labs_ports: &[u16]) -> Result<u16> {
     let mut used: Vec<u16> = labs_ports.to_vec();
     used.extend(all(home).iter().filter_map(|(_, e)| e.lan_port));
     (47100..48000)
-        .find(|p| !used.contains(p) && std::net::UdpSocket::bind(("127.0.0.1", *p)).is_ok())
+        .find(|p| {
+            !used.contains(p)
+                && std::net::UdpSocket::bind(("127.0.0.1", *p)).is_ok()
+                && std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok()
+        })
         .ok_or_else(|| anyhow!("no free lab LAN port in 47100-47999"))
 }
 

@@ -142,7 +142,7 @@ struct Machine {
     serial: Option<PathBuf>,
     qmp: Option<String>,
     no_shutdown: bool,
-    /// the VM has a lab LAN NIC (-netdev dgram,id=lan0)
+    /// the VM has a lab LAN NIC (-netdev dgram,id=lan0; stream,id=lan0 with WTL_LAN=hub)
     lan: bool,
     /// -machine (pc, q35, virt)
     machine: String,
@@ -213,7 +213,7 @@ fn fake_qemu(args: &[String]) -> i32 {
             }
             "-qmp" => m.qmp = Some(split_opts(&v)[0].clone()),
             "-vnc" => fake_vnc(&v),
-            "-netdev" if v.starts_with("dgram,id=lan0") => m.lan = true,
+            "-netdev" if v.starts_with("dgram,id=lan0") || v.starts_with("stream,id=lan0") => m.lan = true,
             _ => {}
         }
     }

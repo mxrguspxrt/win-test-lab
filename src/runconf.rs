@@ -49,6 +49,7 @@ pub const RESERVED: &[&str] = &[
     "WTL_MEM",
     "WTL_PASSWORD",
     "WTL_NIC",
+    "WTL_LAN",
     "WTL_OVMF_CODE",
     "WTL_OVMF_VARS",
     "WTL_AAVMF_CODE",

@@ -433,7 +433,7 @@ fn check_iso(c: &CheckIso) -> Result<i32> {
             Ok(imgs) => {
                 let first = imgs.first();
                 let (b, a) = (first.and_then(|i| i.build).unwrap_or(0), first.map(|i| i.arch_name()).unwrap_or_default());
-                let keys: Vec<&str> = table.iter().filter(|o| o.build == b.to_string() && o.arch == a).map(|o| o.key.as_str()).collect();
+                let keys: Vec<&str> = table.iter().filter(|o| !o.is_vhd() && o.served_by(&imgs)).map(|o| o.key.as_str()).collect();
                 println!(
                     "  Windows build {}, {}; serves: {}",
                     b,

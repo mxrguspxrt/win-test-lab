@@ -115,7 +115,8 @@ mod imp {
 mod imp {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
-    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::Foundation::{CloseHandle, SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STILL_ACTIVE};
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, TerminateProcess, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, PROCESS_QUERY_LIMITED_INFORMATION,
         PROCESS_TERMINATE,
@@ -124,6 +125,18 @@ mod imp {
     pub fn detach(cmd: &mut Command) {
         // a console Ctrl+C is not delivered to a new process group
         cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        // Windows hands a child every inheritable handle of ours, not just the stdio it is
+        // given: our own stdout, when it is a pipe (`wtl up LAB | tee`, CI, a coding agent),
+        // would stay open in QEMU or the LAN hub, and the reader would wait for them to end.
+        // (Stdio::inherit() still works: std duplicates the handle for that child.)
+        unsafe {
+            for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                let h = GetStdHandle(id);
+                if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                    SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+                }
+            }
+        }
     }
 
     pub fn alive(pid: u32) -> bool {

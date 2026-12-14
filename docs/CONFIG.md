@@ -93,7 +93,7 @@ to choose it yourself (then keep it unique). `wtl status <run or lab file>` show
 | `netbios` | AD mode | NetBIOS domain name (1-15 of `A-Z 0-9 . _ -`); users log on as `LAB\student1`. Must be absent in workgroup mode. |
 | `admin_password` | no (default `WinTest!2026`) | Password of the `Administrator`: the domain Administrator (also the DSRM password) in AD mode, every machine's local Administrator in workgroup mode. Must meet Windows' complexity rules and must not contain the account name. |
 | `network.subnet` | AD mode, or several machines | First three octets of the lab's private /24, e.g. `10.77.30`. |
-| `network.lan_port` | with `network` | UDP port of the lab's private LAN on the host (any free port; two labs that run at the same time need different ports). |
+| `network.lan_port` | with `network` | Port of the lab's private LAN on the host: its UDP multicast port, on Windows the TCP port of `wtl`'s LAN hub (any free port; two labs that run at the same time need different ports). |
 | `machines` | yes | The machines, keyed by **name**. The name is also the Windows computer name (1-15 of `A-Z 0-9 . _ -`). At most one has `role: "dc"`. |
 | `users` | no | Domain users (AD) or local users on every machine (workgroup), keyed by user name. Default: none. |
 

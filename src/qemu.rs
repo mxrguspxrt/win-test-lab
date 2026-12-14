@@ -127,6 +127,9 @@ pub struct Env {
     pub display: String,
     /// WTL_TEST_FAST=1: skip the fixed settle sleeps (for the fake-QEMU tests)
     pub fast: bool,
+    /// WTL_LAN=hub (the default on Windows): the lab LAN goes through `wtl`'s own hub
+    /// (lanhub.rs) over loopback TCP; mcast (elsewhere): a UDP multicast group
+    pub lan_hub: bool,
 }
 
 /// The WTL_* defaults, as `NAME -> value` pairs, given the home.
@@ -216,6 +219,15 @@ impl Env {
             None => Accel::host_default(),
         };
         let display = nonempty("WTL_DISPLAY").unwrap_or_else(|| if cfg!(target_os = "macos") { "cocoa" } else { "gtk" }.into());
+        let lan_hub = match nonempty("WTL_LAN").as_deref() {
+            None => cfg!(windows),
+            Some("hub") => true,
+            Some("mcast") if cfg!(windows) => {
+                bail!("WTL_LAN=mcast does not work on Windows: QEMU there cannot join a multicast group (leave WTL_LAN unset, or hub)")
+            }
+            Some("mcast") => false,
+            Some(o) => bail!("WTL_LAN={} is not one of hub, mcast", o),
+        };
         Ok(Env {
             home: home.clone(),
             iso_dir: PathBuf::from(get("WTL_ISO_DIR")),
@@ -235,6 +247,7 @@ impl Env {
             aavmf_vars: PathBuf::from(get("WTL_AAVMF_VARS")),
             display,
             fast: get("WTL_TEST_FAST") == "1",
+            lan_hub,
         })
     }
 
@@ -287,15 +300,34 @@ impl Env {
     }
 }
 
-/// The private VM-to-VM LAN: a UDP multicast group on loopback (`-netdev dgram`). It joins
-/// any number of VMs without root; every machine of a lab uses the same group and port, and
-/// different labs use different ports.
+/// The private VM-to-VM LAN: every machine of a lab on the same port, different labs on
+/// different ports. Two ways, by `Env::lan_hub` (WTL_LAN):
+///
+/// * mcast (Linux, macOS): a UDP multicast group on loopback (`-netdev dgram`). Any number of
+///   VMs join it, without root and without a process of `wtl`'s.
+/// * hub (Windows): QEMU for Windows binds its socket to the multicast address, which Windows
+///   refuses, so each VM connects over loopback TCP (`-netdev stream`) to the lab's hub, a
+///   `wtl tool lan-hub` process that sends every frame on to all the other VMs (lanhub.rs).
 #[derive(Clone, Debug)]
 pub struct Lan {
-    /// multicast group address, e.g. 239.77.30.1
+    /// multicast group address, e.g. 239.77.30.1 (mcast only)
     pub group: String,
-    /// UDP port (the lab's `network.lan_port`)
+    /// the lab's `network.lan_port`: the multicast group's UDP port, or the hub's TCP port
     pub port: u16,
+}
+
+/// The `-netdev` value of the lab LAN NIC (id lan0).
+fn lan_netdev(env: &Env, lan: &Lan) -> String {
+    let Lan { group, port } = lan;
+    if env.lan_hub {
+        format!("stream,id=lan0,server=off,addr.type=inet,addr.host=127.0.0.1,addr.port={port}")
+    } else {
+        // one multicast group carries the whole lab LAN; each VM both sends to and receives
+        // on 127.0.0.1:PORT of group GROUP
+        format!(
+            "dgram,id=lan0,remote.type=inet,remote.host={group},remote.port={port},local.type=inet,local.host=127.0.0.1,local.port={port}"
+        )
+    }
 }
 
 /// What one VM needs: disks, discs, serial log, monitor, display, LAN.
@@ -412,14 +444,9 @@ pub fn command(env: &Env, o: &Opts) -> Result<Vec<String>> {
         }
         push(&["-netdev", &net, "-device", &format!("{},netdev=net0", env.nic)]);
     }
-    if let Some(Lan { group, port }) = &o.lan {
-        // one multicast group carries the whole lab LAN; each VM both sends to and receives
-        // on 127.0.0.1:PORT of group GROUP
-        let nd = format!(
-            "dgram,id=lan0,remote.type=inet,remote.host={group},remote.port={port},local.type=inet,local.host=127.0.0.1,local.port={port}"
-        );
+    if let Some(lan) = &o.lan {
         let mac = o.lan_mac.as_ref().map(|m| format!(",mac={}", m)).unwrap_or_default();
-        push(&["-netdev", &nd, "-device", &format!("{},netdev=lan0{}", env.nic, mac)]);
+        push(&["-netdev", &lan_netdev(env, lan), "-device", &format!("{},netdev=lan0{}", env.nic, mac)]);
     }
     if let Some(s) = &o.serial {
         // appended to: a fresh QEMU after a reboot (reboot_restarts_qemu) continues the same log
@@ -517,12 +544,9 @@ pub fn command_arm64(env: &Env, o: &Opts) -> Result<Vec<String>> {
         }
         push(&["-netdev", &net, "-device", "virtio-net-pci,netdev=net0"]);
     }
-    if let Some(Lan { group, port }) = &o.lan {
-        let nd = format!(
-            "dgram,id=lan0,remote.type=inet,remote.host={group},remote.port={port},local.type=inet,local.host=127.0.0.1,local.port={port}"
-        );
+    if let Some(lan) = &o.lan {
         let mac = o.lan_mac.as_ref().map(|m| format!(",mac={}", m)).unwrap_or_default();
-        push(&["-netdev", &nd, "-device", &format!("virtio-net-pci,netdev=lan0{}", mac)]);
+        push(&["-netdev", &lan_netdev(env, lan), "-device", &format!("virtio-net-pci,netdev=lan0{}", mac)]);
     }
     if let Some(q) = &o.qmp {
         push(&["-qmp", &format!("{},server=on,wait=off", q.qemu_arg())]);
@@ -613,6 +637,8 @@ mod tests {
         // as if WTL_ACCEL were set: the pinned x64 command lines hold on any host CPU
         e.accel_forced = true;
         e.cpu = None;
+        // the pinned command lines have the multicast LAN on any host (the hub: lan_hub())
+        e.lan_hub = false;
         e
     }
 
@@ -768,5 +794,39 @@ mod tests {
         );
         // members still get user-mode NAT
         assert!(a.contains("user,id=net0"), "{}", a);
+    }
+
+    /// WTL_LAN=hub (Windows' default): the LAN NIC connects to the lab's hub over loopback TCP,
+    /// x64 and arm64 alike; mcast is refused on Windows, anything else everywhere.
+    #[test]
+    fn lan_hub() {
+        let mut e = env();
+        e.lan_hub = true;
+        let o = Opts {
+            name: "lab-relay-CL1".into(),
+            mem: "4096".into(),
+            disk: "/s/CL1.qcow2".into(),
+            lan: Some(Lan { group: "239.77.30.1".into(), port: 47030 }),
+            lan_mac: Some("52:54:00:4c:41:11".into()),
+            ..Default::default()
+        };
+        let want = "-netdev stream,id=lan0,server=off,addr.type=inet,addr.host=127.0.0.1,addr.port=47030 -device";
+        let a = command(&e, &o).unwrap().join(" ");
+        assert!(a.contains(&format!("{} e1000,netdev=lan0,mac=52:54:00:4c:41:11", want)), "{}", a);
+        assert!(!a.contains("dgram") && !a.contains("239.77"), "{}", a);
+        e.aavmf_code = std::env::current_exe().unwrap(); // any existing file
+        let a = command(&e, &Opts { arch: Arch::Arm64, uefi: Some("/s/vars.fd".into()), ..o }).unwrap().join(" ");
+        assert!(a.contains(&format!("{} virtio-net-pci,netdev=lan0,mac=52:54:00:4c:41:11", want)), "{}", a);
+
+        let home = Home::fixed(Path::new("/r"));
+        let with = |v: &str| {
+            let mut vars = seed_vars(&home);
+            vars.insert("WTL_LAN".into(), v.into());
+            Env::from_vars(&home, &vars)
+        };
+        assert!(with("hub").unwrap().lan_hub);
+        assert_eq!(with("").unwrap().lan_hub, cfg!(windows));
+        assert_eq!(with("mcast").is_err(), cfg!(windows));
+        assert!(with("bridge").is_err());
     }
 }

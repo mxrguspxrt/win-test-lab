@@ -24,6 +24,22 @@ pub struct OsInfo {
 }
 
 impl OsInfo {
+    /// The Windows builds this OS's install media may have: the `build` column, comma-separated
+    /// (one key covers several releases of the same Windows, e.g. Windows 11 24H2 and 25H2).
+    pub fn builds(&self) -> Vec<u32> {
+        self.build.split(',').filter_map(|b| b.trim().parse().ok()).collect()
+    }
+
+    /// Whether install media with these WIM images installs this OS: image 1 has one of its
+    /// builds and its CPU, and some image its installation type (Windows 11 24H2 and Server 2025
+    /// are both build 26100; "Client" vs "Server" tells them apart).
+    pub fn served_by(&self, imgs: &[crate::winiso::WimImage]) -> bool {
+        let Some(first) = imgs.first() else { return false };
+        first.build.is_some_and(|b| self.builds().contains(&b))
+            && first.arch_name() == self.arch
+            && imgs.iter().any(|i| i.installation_type.eq_ignore_ascii_case(&self.inst_type))
+    }
+
     /// The base image is imported from a .vhd rather than installed from an ISO.
     pub fn is_vhd(&self) -> bool {
         self.source.starts_with("vhd")
@@ -184,12 +200,39 @@ mod tests {
         let w = lookup(p, "win11").unwrap();
         assert_eq!((w.kind.as_str(), w.firmware.as_str(), w.arch.as_str()), ("client", "uefi", "x64"));
         let a = lookup(p, "win11-arm64").unwrap();
-        assert_eq!((a.build.as_str(), a.firmware.as_str(), a.arch.as_str()), ("26300", "uefi", "arm64"));
+        assert_eq!(a.builds(), [26100, 26200, 26300]);
+        assert_eq!((a.firmware.as_str(), a.arch.as_str()), ("uefi", "arm64"));
         assert_eq!(a.display, "Windows 11 Pro on Arm");
         for o in parse_table(p) {
             assert!(o.arch == "x64" || o.arch == "arm64", "{}: arch {:?}", o.key, o.arch);
             assert!(o.min_disk_gb.parse::<u32>().is_ok(), "{}: min_disk_gb {:?}", o.key, o.min_disk_gb);
+            assert!(!o.builds().is_empty(), "{}: build {:?}", o.key, o.build);
         }
         assert!(lookup(p, "xp").is_none());
+    }
+
+    /// Which OS keys install media serves: build, CPU and installation type (Windows 11 24H2 and
+    /// Server 2025 share build 26100; x64 and arm64 Windows 11 share every build).
+    #[test]
+    fn served_by() {
+        let img = |build: u32, arch: u32, t: &str| crate::winiso::WimImage {
+            index: 1,
+            name: String::new(),
+            edition_id: String::new(),
+            installation_type: t.into(),
+            build: Some(build),
+            arch: Some(arch),
+        };
+        let serves = |imgs: &[crate::winiso::WimImage]| -> Vec<String> {
+            parse_table(crate::assets::OSLIST).into_iter().filter(|o| !o.is_vhd() && o.served_by(imgs)).map(|o| o.key).collect()
+        };
+        assert_eq!(serves(&[img(26100, 9, "Server Core"), img(26100, 9, "Server")]), ["2025"]);
+        assert_eq!(serves(&[img(26100, 9, "Client")]), ["win11"]);
+        assert_eq!(serves(&[img(26200, 9, "Client")]), ["win11"]);
+        assert_eq!(serves(&[img(26200, 12, "Client")]), ["win11-arm64"]);
+        assert_eq!(serves(&[img(19045, 9, "Client")]), ["win10"]);
+        assert_eq!(serves(&[img(17763, 9, "Server Core"), img(17763, 9, "Server")]), ["2019"]);
+        assert!(serves(&[img(22000, 9, "Client")]).is_empty(), "Windows 11 21H2 is no key's");
+        assert!(serves(&[]).is_empty());
     }
 }
