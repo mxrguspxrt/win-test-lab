@@ -55,6 +55,16 @@ TCG (`-accel tcg,thread=multi`), which works but is several times slower (see th
 table in README.md). `wtl` scales its fixed waits (logon, power-off) by 6 for an emulated
 machine. `WTL_ACCEL` forces one accelerator for every machine.
 
+Under WHPX (a Windows host) a reset inside QEMU is broken (QEMU 11.1): once Windows has run,
+the BIOS after a reboot either stops the VM ("WHPX: Unexpected VP exit code 4") or never gets
+past its first instructions. So there every x64 machine boots cold each time: QEMU runs with
+`-no-reboot`, a guest reboot ends it, and `wtl` starts a fresh QEMU on the same disk, its
+serial log continuing (an image build until `BUILD_DONE`; a lab whenever it waits on the
+machine). A machine left running after `wtl` is done (`wtl up`) that reboots stays off. WHPX
+keeps its default interrupt controller:
+`kernel-irqchip=off` with two or more vCPUs hangs Windows at its boot spinner (QEMU issue
+#3178).
+
 | | x64 machine | arm64 machine |
 |---|---|---|
 | QEMU | `WTL_QEMU`, machine `pc` (BIOS) or `q35` (UEFI) | `WTL_QEMU_ARM64`, machine `virt`, always UEFI |

@@ -234,7 +234,7 @@ can test:
 |------|---------|-----|
 | **Linux** (x64) | all of them | KVM. Tested. |
 | **macOS** (Apple Silicon) | **Windows 11 on Arm only** | Apple's hypervisor. Tested. |
-| **Windows** (x64) | all but Server 2003 R2 and 2008 R2 (they need libguestfs, Linux only) | Windows Hypervisor Platform. Compiles, not tested yet. |
+| **Windows** (x64) | all but Server 2003 R2 and 2008 R2 (they need libguestfs, Linux only) | Windows Hypervisor Platform. Tested with Server 2025 on Windows 11 (QEMU 11.1): its image and `single-2025`. Each reboot starts a fresh QEMU ([SPEC.md](https://github.com/mxrguspxrt/win-test-lab/blob/main/SPEC.md#cpus-and-acceleration)). |
 
 An Apple Silicon Mac has an Arm CPU, and the only Windows with an Arm64 installer is Windows 11.
 Any x64 Windows would be emulated there, much too slowly (a Server 2025 install took 73

@@ -323,6 +323,9 @@ pub struct MultiLab {
     vms: Vec<Vm>,
     /// serial-log offset per machine (each wait continues where the last stopped)
     offsets: HashMap<String, u64>,
+    /// the disk and discs each machine booted with, to start it again after a reboot
+    /// ([`MultiLab::restart_vm`])
+    media: HashMap<String, (PathBuf, Vec<PathBuf>)>,
     qmp_tcp: bool,
 }
 
@@ -786,6 +789,7 @@ impl MultiLab {
             deadline: now.checked_add(limit).unwrap_or(now + Duration::from_secs(100 * 365 * 86400)),
             vms,
             offsets: HashMap::new(),
+            media: HashMap::new(),
             qmp_tcp,
         })
     }
@@ -1745,7 +1749,9 @@ impl MultiLab {
         }
     }
 
-    fn start_vm(&self, vm: &Vm, disk: PathBuf, cds: Vec<PathBuf>) -> Result<()> {
+    /// Start a machine's QEMU. `fresh`: a new serial log; else (a restart after a reboot) it
+    /// goes on appending to the one it has.
+    fn start_vm(&self, vm: &Vm, disk: PathBuf, cds: Vec<PathBuf>, fresh: bool) -> Result<()> {
         // an imported Hyper-V VHD boots from the legacy IDE controller: four slots in all, the
         // system disk plus at most three CD-ROMs (the control disc and one per mounted drive)
         if vm.os.is_vhd() && cds.len() > 3 {
@@ -1777,7 +1783,9 @@ impl MultiLab {
         };
         o.qmp = Some(self.new_qmp_addr(&vm.name)?);
         let serial = self.st(&format!("{}.serial.log", vm.name));
-        write_file(&serial, b"")?;
+        if fresh {
+            write_file(&serial, b"")?;
+        }
         o.serial = Some(serial);
         if self.show {
             o.show = true;
@@ -1794,8 +1802,40 @@ impl MultiLab {
             (None, _) => "window".to_string(),
         };
         write_file(&self.st(&format!("{}.vnc", vm.name)), format!("{}\n", vnc))?;
-        log(&format!("  {} started ({})", vm.name, vnc));
+        log(&format!("  {} started{} ({})", vm.name, if fresh { "" } else { " again" }, vnc));
         Ok(())
+    }
+
+    /// Start a machine again on the disk and discs it booted with, its serial log continuing:
+    /// a reboot where a reset inside QEMU is broken (qemu::Env::reboot_restarts_qemu). A QEMU
+    /// still running is stopped first.
+    fn restart_vm(&self, name: &str) -> Result<()> {
+        if let Some(pid) = self.vm_pid(name) {
+            if !self.qmp_quit(name) {
+                sys::terminate(pid);
+            }
+            let mut i = 0;
+            while sys::pid_alive(pid) && i < 50 {
+                self.nap(0.2)?;
+                i += 1;
+            }
+            if sys::pid_alive(pid) {
+                sys::kill_hard(pid);
+            }
+        }
+        let (disk, cds) = self.media.get(name).cloned().ok_or_else(|| anyhow!("{} was not started by this command", name))?;
+        self.start_vm(self.vm(name), disk, cds, false)
+    }
+
+    /// Reset a machine: QMP system_reset, or a fresh QEMU where resets are broken.
+    fn reset_vm(&self, name: &str) {
+        if self.env.reboot_restarts_qemu(self.vm(name).arch()) {
+            if let Err(e) = self.restart_vm(name) {
+                warn(&format!("{}: could not start it again: {:#}", name, e));
+            }
+        } else {
+            self.qmp_cmd(name, "system_reset");
+        }
     }
 
     /// Boot every machine (DC first so its LAN endpoint and DNS come up before members).
@@ -1822,7 +1862,8 @@ impl MultiLab {
         if !build && self.cmd == "run" {
             cds.extend(self.make_mount_isos(&self.vms[vm_idx])?);
         }
-        self.start_vm(&self.vms[vm_idx], disk, cds)?;
+        self.media.insert(name.to_string(), (disk.clone(), cds.clone()));
+        self.start_vm(&self.vms[vm_idx], disk, cds, true)?;
         if first {
             self.settle(1.0)?; // let the DC's multicast endpoint come up first
         }
@@ -1848,21 +1889,31 @@ impl MultiLab {
     }
 
     fn serial_wait(&mut self, vm: &str, until: &[&str], fail: &[&str], timeout: f64) -> Result<Outcome> {
-        let mut off = self.offsets.get(vm).copied().unwrap_or(0);
-        let w = Wait { until, fail, timeout: Some(timeout), pid: self.read_pid(vm), progress: true, events_file: None };
-        let o = w.run(&self.st(&format!("{}.serial.log", vm)), &mut off);
-        self.offsets.insert(vm.to_string(), off);
-        if o == Outcome::Interrupted {
-            return Err(self.interrupted());
+        let mut restarts = 0;
+        loop {
+            let mut off = self.offsets.get(vm).copied().unwrap_or(0);
+            let w = Wait { until, fail, timeout: Some(timeout), pid: self.read_pid(vm), progress: true, events_file: None };
+            let o = w.run(&self.st(&format!("{}.serial.log", vm)), &mut off);
+            self.offsets.insert(vm.to_string(), off);
+            if o == Outcome::Interrupted {
+                return Err(self.interrupted());
+            }
+            // the guest rebooted (or powered off) and its QEMU ended (-no-reboot): boot it again
+            if o == Outcome::Exited && self.env.reboot_restarts_qemu(self.vm(vm).arch()) && restarts < 3 {
+                restarts += 1;
+                log(&format!("  {} rebooted: starting a fresh QEMU on its disk", vm));
+                self.restart_vm(vm)?;
+                continue;
+            }
+            return Ok(o);
         }
-        Ok(o)
     }
 
     fn reset_if_off(&self, vm: &str) -> bool {
         let st = self.vm_status(vm);
         if st == "shutdown" || st == "guest-panicked" {
             warn(&format!("{} powered off on a reboot request; resetting it", vm));
-            self.qmp_cmd(vm, "system_reset");
+            self.reset_vm(vm);
             return true;
         }
         false
@@ -1924,7 +1975,7 @@ impl MultiLab {
             }
             if !self.reset_if_off(vm) {
                 warn(&format!("{}: no logon within {} min (autologon stuck?) - resetting it ({}/3)", vm, wait as u64 / 60, attempt));
-                self.qmp_cmd(vm, "system_reset");
+                self.reset_vm(vm);
             }
         }
         self.wait_ev(vm, "AGENT_START", "LAB_FAIL", label).map(|_| ())

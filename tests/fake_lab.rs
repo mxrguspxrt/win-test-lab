@@ -199,7 +199,7 @@ fn fake_qemu(args: &[String]) -> i32 {
                 }
             }
             "-machine" => m.machine = v,
-            // arm64: the serial port is a file chardev (shared with the guest's TCP channel)
+            // the serial port is a file chardev (arm64: shared with the guest's TCP channel)
             "-chardev" => {
                 let d = kv(&v);
                 if d.get("id").map(String::as_str) == Some("ser0") {

@@ -256,6 +256,15 @@ impl Env {
         }
     }
 
+    /// A machine of ARCH reboots by a fresh QEMU: under WHPX (x64) a reset inside QEMU is
+    /// broken (QEMU 11.1 on Windows 11): once Windows has run, the BIOS after the reset either
+    /// stops the VM ("WHPX: Unexpected VP exit code 4") or never gets past its first
+    /// instructions. So such a VM gets `-no-reboot` (a guest reboot ends QEMU), and whoever
+    /// waits on it (build.rs, labrun.rs) starts a new QEMU on the same disk: a cold boot.
+    pub fn reboot_restarts_qemu(&self, arch: Arch) -> bool {
+        arch == Arch::X64 && self.accel_for(arch) == Accel::Whpx
+    }
+
     /// check_tools: qemu (for every ARCH in use) + qemu-img runnable, the accelerator usable.
     pub fn check_tools(&self, arches: &[Arch]) -> Result<()> {
         for a in arches {
@@ -353,7 +362,11 @@ pub fn command(env: &Env, o: &Opts) -> Result<Vec<String>> {
         Accel::Tcg => push(&["-cpu", &cpu("max")]),
         Accel::Kvm => push(&["-enable-kvm", "-cpu", &cpu("host,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic,hv_time")]),
         Accel::Hvf => push(&["-accel", "hvf", "-cpu", &cpu("host")]),
-        Accel::Whpx => push(&["-accel", "whpx,kernel-irqchip=off", "-cpu", &cpu("max")]),
+        // the hypervisor's interrupt controller, whpx's default (QEMU's docs keep
+        // kernel-irqchip=off for debugging). With kernel-irqchip=off and two or more vCPUs,
+        // Windows Server 2025's installer never gets past its boot spinner (QEMU issue #3178).
+        // Reboots: see reboot_restarts_qemu.
+        Accel::Whpx => push(&["-accel", "whpx", "-cpu", &cpu("max")]),
     }
     if let Some(vars) = &o.uefi {
         ensure!(
@@ -409,7 +422,8 @@ pub fn command(env: &Env, o: &Opts) -> Result<Vec<String>> {
         push(&["-netdev", &nd, "-device", &format!("{},netdev=lan0{}", env.nic, mac)]);
     }
     if let Some(s) = &o.serial {
-        push(&["-serial", &format!("file:{}", s.display())]);
+        // appended to: a fresh QEMU after a reboot (reboot_restarts_qemu) continues the same log
+        push(&["-chardev", &format!("file,id=ser0,path={},append=on", qesc(s)), "-serial", "chardev:ser0"]);
     }
     if let Some(q) = &o.qmp {
         push(&["-qmp", &format!("{},server=on,wait=off", q.qemu_arg())]);
@@ -426,9 +440,12 @@ pub fn command(env: &Env, o: &Opts) -> Result<Vec<String>> {
     if let Some(p) = &o.pidfile {
         push(&["-pidfile", &p.to_string_lossy()]);
     }
-    // keep QEMU alive if the guest powers off (some clients do that on a reboot request); the
-    // host then issues system_reset to continue. A guest reset still reboots normally.
-    if o.no_shutdown {
+    if env.reboot_restarts_qemu(Arch::X64) {
+        // a guest reboot (or power-off) ends QEMU; the host starts a fresh one
+        push(&["-no-reboot"]);
+    } else if o.no_shutdown {
+        // keep QEMU alive if the guest powers off (some clients do that on a reboot request);
+        // the host then issues system_reset to continue. A guest reset still reboots normally.
         push(&["-no-shutdown"]);
     }
     Ok(a)
@@ -617,7 +634,7 @@ mod tests {
             ..Default::default()
         };
         let got: Vec<String> = command(&env(), &o).unwrap().iter().map(|a| shell_quote(a)).collect();
-        let want = r"qemu-system-x86_64 -name lab-school-CL1 -machine pc -m 4096 -smp 2 -enable-kvm -cpu host\,hv_relaxed\,hv_spinlocks=0x1fff\,hv_vapic\,hv_time -rtc base=localtime -vga std -usb -device usb-tablet -device ich9-ahci\,id=ahci -drive id=disk0\,if=none\,format=qcow2\,file=/home/u/my\ labs/labs/state/school/CL1.qcow2\,cache=writeback\,discard=unmap\,detect-zeroes=unmap -device ide-hd\,drive=disk0\,bus=ahci.0 -drive file=/home/u/my\ labs/labs/state/school/CL1.iso\,media=cdrom\,if=ide\,index=0\,readonly=on -drive file=/home/u/my\ labs/labs/state/school/mount-CL1-X.iso\,media=cdrom\,if=ide\,index=1\,readonly=on -netdev user\,id=net0 -device e1000\,netdev=net0 -netdev dgram\,id=lan0\,remote.type=inet\,remote.host=239.77.30.1\,remote.port=47030\,local.type=inet\,local.host=127.0.0.1\,local.port=47030 -device e1000\,netdev=lan0\,mac=52:54:00:4c:41:11 -serial file:/home/u/my\ labs/labs/state/school/CL1.serial.log -qmp unix:/home/u/my\ labs/labs/state/school/CL1.qmp\,server=on\,wait=off -boot order=c -display none -vnc 127.0.0.1:11\,to=99 -no-shutdown";
+        let want = r"qemu-system-x86_64 -name lab-school-CL1 -machine pc -m 4096 -smp 2 -enable-kvm -cpu host\,hv_relaxed\,hv_spinlocks=0x1fff\,hv_vapic\,hv_time -rtc base=localtime -vga std -usb -device usb-tablet -device ich9-ahci\,id=ahci -drive id=disk0\,if=none\,format=qcow2\,file=/home/u/my\ labs/labs/state/school/CL1.qcow2\,cache=writeback\,discard=unmap\,detect-zeroes=unmap -device ide-hd\,drive=disk0\,bus=ahci.0 -drive file=/home/u/my\ labs/labs/state/school/CL1.iso\,media=cdrom\,if=ide\,index=0\,readonly=on -drive file=/home/u/my\ labs/labs/state/school/mount-CL1-X.iso\,media=cdrom\,if=ide\,index=1\,readonly=on -netdev user\,id=net0 -device e1000\,netdev=net0 -netdev dgram\,id=lan0\,remote.type=inet\,remote.host=239.77.30.1\,remote.port=47030\,local.type=inet\,local.host=127.0.0.1\,local.port=47030 -device e1000\,netdev=lan0\,mac=52:54:00:4c:41:11 -chardev file\,id=ser0\,path=/home/u/my\ labs/labs/state/school/CL1.serial.log\,append=on -serial chardev:ser0 -qmp unix:/home/u/my\ labs/labs/state/school/CL1.qmp\,server=on\,wait=off -boot order=c -display none -vnc 127.0.0.1:11\,to=99 -no-shutdown";
         assert_eq!(got.join(" "), want);
     }
 
@@ -664,7 +681,12 @@ mod tests {
         let tcg = if Arch::host() == Arch::X64 { " -smp 2 -cpu max -rtc" } else { " -smp 2 -accel tcg,thread=multi -cpu max -rtc" };
         assert!(command(&e, &o).unwrap().join(" ").contains(tcg));
         e.accel = Accel::Whpx;
-        assert!(command(&e, &o).unwrap().join(" ").contains("-accel whpx,kernel-irqchip=off -cpu max"));
+        // whpx: its default irqchip, and a guest reboot ends QEMU (-no-reboot instead of
+        // -no-shutdown: the host starts a fresh one)
+        let whpx = command(&e, &Opts { no_shutdown: true, ..o.clone() }).unwrap().join(" ");
+        assert!(whpx.contains(" -smp 2 -accel whpx -cpu max ") && !whpx.contains("kernel-irqchip"), "{}", whpx);
+        assert!(whpx.ends_with(" -no-reboot") && !whpx.contains("-no-shutdown"), "{}", whpx);
+        assert!(e.reboot_restarts_qemu(Arch::X64) && !e.reboot_restarts_qemu(Arch::Arm64));
         e.cpu = Some("Skylake-Client".into());
         assert!(command(&e, &o).unwrap().join(" ").contains("-cpu Skylake-Client"));
         let t = Opts { qmp: Some(Addr::Tcp("127.0.0.1:4444".into())), ..o };

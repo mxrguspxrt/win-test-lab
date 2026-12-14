@@ -482,6 +482,10 @@ fn press_boot_key(addr: Addr, serial: PathBuf, pid: u32) {
 /// How long [`press_boot_key`] presses Enter (the prompt waits ~5 s).
 const BOOT_KEY_SECS: f64 = 7.0;
 
+/// The most fresh QEMUs a build starts after guest reboots, where every reboot needs one
+/// (qemu::Env::reboot_restarts_qemu). An install reboots 3-4 times, Windows Update a few more.
+const MAX_RESTARTS: u32 = 40;
+
 /// Some imported images stop in their first-boot setup at a dialog no answer file can skip:
 /// Server 2003's evaluation edition shows "This is an evaluation copy of Windows..." and then
 /// the Date and Time page. Press Enter over QMP every few seconds until the guest has written
@@ -672,7 +676,7 @@ pub fn build(env: &Env, b: &Build, qmp_tcp: bool) -> Result<()> {
         Addr::Unix(p)
     };
     let vnc = if b.show { None } else { Some(pick_vnc_display().context("no free VNC display (ports 5900-5999 all in use)")?) };
-    let o = Opts {
+    let mut o = Opts {
         name: format!("wtl-build-{}", b.image),
         mem: std::env::var("WTL_MEM").ok().filter(|m| !m.is_empty()).unwrap_or_else(|| "4096".into()),
         disk: partial.clone(),
@@ -690,11 +694,12 @@ pub fn build(env: &Env, b: &Build, qmp_tcp: bool) -> Result<()> {
         ..Default::default()
     };
     let argv = qemu::command(env, &o)?;
-    let pid = qemu::start(&argv, &run_dir.join("qemu.log"))?;
+    let mut pid = qemu::start(&argv, &run_dir.join("qemu.log"))?;
     write_file(&run_dir.join("qemu.pid"), format!("{}\n", pid))?;
     // the display QEMU took (the next free one if another VM got `vnc` first); asked before the
     // keypress threads below, which hold the QMP socket while they run
     let vnc = vnc.map(|n| bound_vnc_display(&addr, n));
+    let mut addr = addr;
     // only the UEFI "press any key to boot from CD" prompt needs the keypress, and only when an
     // installer ISO boots first (never for a VHD import, which boots from its own disk)
     if uefi && boot_d {
@@ -717,15 +722,33 @@ pub fn build(env: &Env, b: &Build, qmp_tcp: bool) -> Result<()> {
     log(&format!("waiting for BUILD_DONE (timeout {} h; Windows Update can take hours)", b.timeout_h));
     let t0 = Instant::now();
     let mut off = 0;
-    let w = Wait {
-        until: &["BUILD_DONE"],
-        fail: &["BUILD_FAIL"],
-        timeout: Some(b.timeout_h * 3600.0),
-        pid: Some(pid),
-        progress: true,
-        events_file: None,
+    let mut restarts = 0;
+    let o = loop {
+        let w = Wait {
+            until: &["BUILD_DONE"],
+            fail: &["BUILD_FAIL"],
+            timeout: Some((b.timeout_h * 3600.0 - t0.elapsed().as_secs_f64()).max(1.0)),
+            pid: Some(pid),
+            progress: true,
+            events_file: None,
+        };
+        let out = w.run(&serial, &mut off);
+        // a guest reboot ended QEMU (-no-reboot under WHPX, see qemu::Env::reboot_restarts_qemu):
+        // boot the disk in a fresh one, on the same display
+        if out != Outcome::Exited || !env.reboot_restarts_qemu(arch) || restarts >= MAX_RESTARTS {
+            break out;
+        }
+        restarts += 1;
+        log(&format!("the guest rebooted: starting a fresh QEMU on its disk ({}/{})", restarts, MAX_RESTARTS));
+        o.boot_once_d = false;
+        o.vnc = vnc;
+        if let Addr::Tcp(_) = addr {
+            addr = Addr::Tcp(format!("127.0.0.1:{}", crate::lab::free_port().context("no free TCP port for QMP")?));
+        }
+        o.qmp = Some(addr.clone());
+        pid = qemu::start(&qemu::command(env, &o)?, &run_dir.join("qemu.log"))?;
+        write_file(&run_dir.join("qemu.pid"), format!("{}\n", pid))?;
     };
-    let o = w.run(&serial, &mut off);
     if o == Outcome::Interrupted {
         // Ctrl-C: the VM runs in its own session and would outlive us
         warn(&format!("interrupted - stopping the build VM; partial disk kept: {}", partial.display()));
