@@ -881,13 +881,9 @@ function Invoke-LabMultiStep($Cfg, [string]$Machine, [int]$N, $S, [int]$TimeoutS
     return 0
 }
 
-# Run a step in the current (logged-on) session, capturing its stdout/stderr to files. With
-# $Keep, a program still running at the deadline is left running and counts as "running".
-function Invoke-LabStepForeground([int]$N, [string]$Path, [string]$ArgsLine, [string]$Cwd, [string]$Out, [string]$Err, [int]$TimeoutS, [bool]$Keep) {
-    $runDir = 'C:\WTL\run'
-    $inF = Join-Path $runDir 'empty.in'
-    foreach ($f in @($Out, $Err)) { if (Test-Path $f) { Remove-Item $f -Force } }
-    [System.IO.File]::WriteAllText($inF, '')
+# What a program path turns into: (file, argument line). .ps1 via powershell, .bat/.cmd via
+# cmd, .msi via msiexec, anything else (an .exe, or a command found on PATH) run directly.
+function Get-LabLaunch([string]$Path, [string]$ArgsLine) {
     $ext = [System.IO.Path]::GetExtension($Path).ToLowerInvariant()
     $file = $Path; $argLine = ''
     if ($ext -eq '.ps1') {
@@ -903,6 +899,18 @@ function Invoke-LabStepForeground([int]$N, [string]$Path, [string]$ArgsLine, [st
     } elseif ($ArgsLine) {
         $argLine = $ArgsLine
     }
+    return @($file, $argLine)
+}
+
+# Run a step in the current (logged-on) session, capturing its stdout/stderr to files. With
+# $Keep, a program still running at the deadline is left running and counts as "running".
+function Invoke-LabStepForeground([int]$N, [string]$Path, [string]$ArgsLine, [string]$Cwd, [string]$Out, [string]$Err, [int]$TimeoutS, [bool]$Keep) {
+    $runDir = 'C:\WTL\run'
+    $inF = Join-Path $runDir 'empty.in'
+    foreach ($f in @($Out, $Err)) { if (Test-Path $f) { Remove-Item $f -Force } }
+    [System.IO.File]::WriteAllText($inF, '')
+    $launch = Get-LabLaunch $Path $ArgsLine
+    $file = $launch[0]; $argLine = $launch[1]
     $sp = @{ FilePath = $file; PassThru = $true; NoNewWindow = $true;
              RedirectStandardOutput = $Out; RedirectStandardError = $Err; RedirectStandardInput = $inF }
     if (Test-Path -LiteralPath $Cwd) { $sp['WorkingDirectory'] = $Cwd }
@@ -921,6 +929,200 @@ function Invoke-LabStepForeground([int]$N, [string]$Path, [string]$ArgsLine, [st
     if ($timedOut -and $Keep) { return @{ ok = $true; running = $true; secs = $secs } }
     if ($timedOut) { Stop-Tree $proc; Start-Sleep -Seconds 1; return @{ ok = $true; timed_out = $true; secs = $secs } }
     return @{ ok = $true; exit = (Get-ExitCodeSafe $proc); secs = $secs }
+}
+
+# ---------------------------------------------------------------- wtl exec
+#
+# `wtl exec` runs one command on a machine that is up. The host has no other way into a booted
+# guest, so it changes a disc: a run or `up` gives every machine one more CD drive (label
+# WTLEXEC) whose \WTLEXEC.JSON is a request, and `wtl exec` puts a new disc in it over QMP (after
+# refreshing the mounted drives' discs from their host folders). Once its steps are done, or at
+# once on `wtl up`, lab.ps1 stays here and watches for a request with a new id:
+#   {"id", "path", "args", "as_": "logon|system|user", "user", "password", "timeout",
+#    "letters": ["X"], "env": {...}}     or     {"id", "cancel": "<the id to stop>"}
+# It reports LAB_EXEC_START, sets the drive letters again, runs the command like a step, sends
+# its output while it runs (OUTPUT stream=x<id>out|x<id>err) and ends with
+# LAB_EXEC_DONE id= exit=N|timeout|launchfail|cancelled secs=.
+
+$ExecFile = 'WTLEXEC.JSON'
+$ExecChunk = 768
+$ExecCap = 8388608   # output bytes sent per stream
+$script:ExecLast = ''
+
+# The request on the exec drive, or $null (no drive, no request, a disc being changed).
+function Read-LabExecRequest {
+    foreach ($d in [System.IO.DriveInfo]::GetDrives()) {
+        try {
+            if ($d.DriveType -ne 'CDRom' -or -not $d.IsReady) { continue }
+            $p = Join-Path $d.RootDirectory.FullName $ExecFile
+            if (Test-Path -LiteralPath $p) { return ([System.IO.File]::ReadAllText($p) | ConvertFrom-Json) }
+        } catch { }
+    }
+    return $null
+}
+
+# A cancel request for $Id on the exec drive?
+function Test-LabExecCancel([string]$Id) {
+    $r = Read-LabExecRequest
+    if ($r -eq $null -or -not [string]$r.id -or [string]$r.id -eq $script:ExecLast) { return $false }
+    $script:ExecLast = [string]$r.id
+    return ([string]$r.cancel -eq $Id)
+}
+
+# Send what the file $S.path has grown by since $S.off as OUTPUT chunks of stream $S.name; with
+# $Final, also OUTPUT_END.
+function Send-LabExecOutput($S, [bool]$Final) {
+    $fs = $null
+    try {
+        if (Test-Path -LiteralPath $S.path) {
+            $fs = New-Object System.IO.FileStream($S.path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+            $S.total = [long]$fs.Length
+            $want = [Math]::Min($S.total, [long]$ExecCap)
+            while ($S.off -lt $want) {
+                $n = [int][Math]::Min([long]$ExecChunk, $want - $S.off)
+                $buf = New-Object byte[] $n
+                [void]$fs.Seek($S.off, [System.IO.SeekOrigin]::Begin)
+                $got = $fs.Read($buf, 0, $n)
+                if ($got -le 0) { break }
+                Send-WtlEvent 'OUTPUT' @('stream', $S.name, 'seq', $S.seq) ([Convert]::ToBase64String($buf, 0, $got))
+                $S.seq = $S.seq + 1
+                $S.off = $S.off + $got
+            }
+        }
+    } catch {
+        # the program may still hold the file without read sharing: try again next time
+    } finally {
+        if ($fs -ne $null) { $fs.Dispose() }
+    }
+    if ($Final) {
+        Send-WtlEvent 'OUTPUT_END' @('stream', $S.name, 'bytes', $S.total, 'sent', $S.off, 'truncated', ([int]($S.total -gt $S.off)))
+    }
+}
+
+# Give drive $Letter its letter again (its disc was just changed; Windows may need a moment to
+# see the new one).
+function Set-LabExecMount([string]$Letter) {
+    $until = [DateTime]::Now.AddSeconds(30 * $script:LabSlow)
+    while ($true) {
+        $res = Invoke-SvcRequest @{ action = 'mount'; letter = $Letter }
+        if ($res.ok) { return }
+        if ([DateTime]::Now -ge $until) { throw "mount ${Letter}: failed: $($res.error)" }
+        Start-Sleep -Seconds 1
+    }
+}
+
+# Run one exec request and report it. Never throws.
+function Invoke-LabExec($Cfg, $Req) {
+    $id = [string]$Req.id
+    $as = [string]$Req.as_
+    if (-not $as) { $as = 'logon' }
+    $path = [string]$Req.path
+    $argsLine = [string]$Req.args
+    $timeout = 600; if ($Req.timeout) { try { $timeout = [int]$Req.timeout } catch { } }
+    Send-WtlEvent 'LAB_EXEC_START' @('id', $id, 'machine', [string]$Cfg.machine, 'as', $as, 'path', $path)
+    $t0 = [DateTime]::Now
+    $runDir = 'C:\WTL\run'
+    $out = @{ path = (Join-Path $runDir "exec-$id.out"); name = "x${id}out"; off = [long]0; seq = 0; total = [long]0 }
+    $err = @{ path = (Join-Path $runDir "exec-$id.err"); name = "x${id}err"; off = [long]0; seq = 0; total = [long]0 }
+    $exit = 'launchfail'; $note = ''
+    $proc = $null; $resPath = $null; $oldEnv = @{}
+    try {
+        if (-not (Test-Path $runDir)) { New-Item -ItemType Directory -Path $runDir -Force | Out-Null }
+        foreach ($l in @($Req.letters | Where-Object { $_ })) { Set-LabExecMount (([string]$l).ToUpper()) }
+        # the boot's run vars, then the request's own
+        $envH = Get-LabRunEnv $Cfg
+        if ($Req.env -ne $null) { foreach ($p in $Req.env.PSObject.Properties) { $envH[[string]$p.Name] = [string]$p.Value } }
+        $cwd = ''
+        if ($path -match '^[A-Za-z]:\\') { $cwd = [System.IO.Path]::GetDirectoryName($path); if (-not $cwd) { $cwd = $path.Substring(0, 3) } }
+        if ($as -eq 'logon') {
+            foreach ($f in @($out.path, $err.path)) { if (Test-Path $f) { Remove-Item $f -Force } }
+            $inF = Join-Path $runDir 'empty.in'
+            [System.IO.File]::WriteAllText($inF, '')
+            $launch = Get-LabLaunch $path $argsLine
+            $sp = @{ FilePath = $launch[0]; PassThru = $true; NoNewWindow = $true;
+                     RedirectStandardOutput = $out.path; RedirectStandardError = $err.path; RedirectStandardInput = $inF }
+            if (-not $cwd) { $cwd = $env:USERPROFILE }
+            if ($cwd -and (Test-Path -LiteralPath $cwd)) { $sp['WorkingDirectory'] = $cwd }
+            if ($launch[1]) { $sp['ArgumentList'] = $launch[1] }
+            foreach ($k in $envH.Keys) { $oldEnv[$k] = [Environment]::GetEnvironmentVariable($k, 'Process'); [Environment]::SetEnvironmentVariable($k, $envH[$k], 'Process') }
+            try { $proc = Start-Process @sp } finally { foreach ($k in $oldEnv.Keys) { [Environment]::SetEnvironmentVariable($k, $oldEnv[$k], 'Process') } }
+            try { $null = $proc.Handle } catch { }
+        } else {
+            # system, or another lab user: the SYSTEM worker runs it; the request is written here
+            # (not with Invoke-SvcRequest, which blocks) so the output can be sent while it runs
+            $req = @{ action = 'run'; path = $path; cwd = $cwd; timeout = $timeout; out = $out.path; err = $err.path;
+                      args = $argsLine; keep_running = $false; env = $envH }
+            if ($as -eq 'user') {
+                $req['user'] = [string]$Req.user
+                $req['password'] = [string]$Req.password
+                $req['domain'] = [string]$Cfg.netbios
+                if ([string]$Cfg.mode -eq 'workgroup') { $req['domain'] = '.' }
+            }
+            if (-not (Test-Path $SvcDir)) { New-Item -ItemType Directory -Path $SvcDir -Force | Out-Null }
+            $sid = [Guid]::NewGuid().ToString('N')
+            $resPath = Join-Path $SvcDir ($sid + '.res.json')
+            [System.IO.File]::WriteAllText((Join-Path $SvcDir ($sid + '.req.json')), ($req | ConvertTo-Json -Compress))
+        }
+        $deadline = $t0.AddSeconds([Math]::Max(5, $timeout))
+        $svcDeadline = $deadline.AddSeconds(120 * $script:LabSlow)
+        $nextCancel = [DateTime]::Now.AddSeconds(1)
+        $cancelled = $false
+        while ($true) {
+            if ($proc -ne $null -and $proc.HasExited) { $exit = [string](Get-ExitCodeSafe $proc); break }
+            if ($resPath -ne $null -and (Test-Path -LiteralPath $resPath)) {
+                Start-Sleep -Milliseconds 100
+                $res = [System.IO.File]::ReadAllText($resPath) | ConvertFrom-Json
+                try { Remove-Item -LiteralPath $resPath -Force } catch { }
+                if (-not $res.ok) { $exit = 'launchfail'; $note = [string]$res.error }
+                elseif ($res.timed_out) { $exit = 'timeout' }
+                elseif ($cancelled) { $exit = 'cancelled' }
+                else { $exit = [string][int]$res.exit }
+                break
+            }
+            $now = [DateTime]::Now
+            if ($proc -ne $null -and $now -ge $deadline) { Stop-Tree $proc; Start-Sleep -Seconds 1; $exit = 'timeout'; break }
+            if ($resPath -ne $null -and $now -ge $svcDeadline) { $exit = 'launchfail'; $note = 'the SYSTEM worker did not answer (is WTL-Svc running?)'; break }
+            if ($now -ge $nextCancel) {
+                $nextCancel = $now.AddSeconds(1)
+                if (Test-LabExecCancel $id) {
+                    if ($proc -ne $null) { Stop-Tree $proc; Start-Sleep -Seconds 1; $exit = 'cancelled'; break }
+                    # the worker's process is SYSTEM's: this user cannot stop it; it runs until its timeout
+                    $cancelled = $true
+                    Send-LabPhase "exec ${id}: a system/user command cannot be stopped from here; it runs until its timeout (${timeout}s)"
+                }
+            }
+            Send-LabExecOutput $out $false
+            Send-LabExecOutput $err $false
+            Start-Sleep -Milliseconds 250
+        }
+    } catch {
+        $exit = 'launchfail'; $note = $_.Exception.Message
+    }
+    Send-LabExecOutput $out $true
+    Send-LabExecOutput $err $true
+    $secs = [Math]::Round(([DateTime]::Now - $t0).TotalSeconds, 1)
+    Send-WtlEvent 'LAB_EXEC_DONE' @('id', $id, 'machine', [string]$Cfg.machine, 'exit', $exit, 'secs', $secs) $note
+}
+
+# After the steps (or on `wtl up`): wait for exec requests, forever.
+function Watch-LabExec($Cfg) {
+    # a request still in the drive from before a reboot is not run again
+    $r = Read-LabExecRequest
+    if ($r -ne $null) { $script:ExecLast = [string]$r.id }
+    Send-WtlEvent 'LAB_EXEC_READY' @('machine', [string]$Cfg.machine)
+    while ($true) {
+        try {
+            $r = Read-LabExecRequest
+            if ($r -ne $null -and [string]$r.id -and [string]$r.id -ne $script:ExecLast) {
+                $script:ExecLast = [string]$r.id
+                # a cancel for a command that already ended: nothing to do
+                if (-not [string]$r.cancel) { Invoke-LabExec $Cfg $r }
+            }
+        } catch {
+            Send-LabPhase ('exec: ' + $_.Exception.Message)
+        }
+        Start-Sleep -Seconds 1
+    }
 }
 
 # ---------------------------------------------------------------- renames
@@ -1129,7 +1331,10 @@ function Invoke-Lab([string]$LabDir) {
         Send-WtlEvent 'LAB_START' @('role', $cfg.role, 'phase', (Get-LabPhase), 'user', "$env:USERDOMAIN\$env:USERNAME")
         if ([string]$cfg.fmt -ne 'multi') { throw "lab.json fmt '$($cfg.fmt)' is not supported (this lab.ps1 reads fmt=multi; rebuild with the current lab)" }
         if ($cfg.slow) { try { $script:LabSlow = [Math]::Max(1, [int]$cfg.slow) } catch { } }
-        return (Invoke-LabMulti $cfg $LabDir)
+        $r = Invoke-LabMulti $cfg $LabDir
+        # a run or `wtl up` with an exec drive: stay and take `wtl exec` commands
+        if ($cfg.exec -and ($r -eq 'done' -or $r -eq 'ready')) { Watch-LabExec $cfg }
+        return $r
     } catch {
         $msg = $_.Exception.Message
         try { $msg = "$msg (line $($_.InvocationInfo.ScriptLineNumber))" } catch { }

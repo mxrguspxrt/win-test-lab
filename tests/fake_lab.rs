@@ -242,14 +242,16 @@ fn fake_qemu(args: &[String]) -> i32 {
         fake_exit(9)
     });
 
+    let _ = CDS.set(Mutex::new(m.cds.clone()));
     let shared = Arc::new(Mutex::new(Shared { status: "running".into() }));
     start_qmp(&qmp, shared.clone(), m.no_shutdown);
 
     let mut g = Guest { serial, name: m.name.clone() };
     g.raw("\u{0}\u{0}SeaBIOS (version fake)\r\nBooting from Hard Disk...\r\n");
     let r = g.run(&m);
-    if let Err(e) = r {
-        g.emit(&format!("WTL LAB_FAIL | fake guest: {}", e));
+    match r {
+        Err(e) => g.emit(&format!("WTL LAB_FAIL | fake guest: {}", e)),
+        Ok(()) => g.exec_loop(),
     }
     // idle until quit / powerdown / the watchdog
     loop {
@@ -258,6 +260,14 @@ fn fake_qemu(args: &[String]) -> i32 {
 }
 
 static PIDFILE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
+/// the discs in the CD drives (index -> file); `blockdev-change-medium` changes them
+static CDS: std::sync::OnceLock<Mutex<BTreeMap<usize, PathBuf>>> = std::sync::OnceLock::new();
+
+/// QEMU's name for the legacy IDE CD-ROM at -drive index=N
+fn ide_name(i: usize) -> String {
+    format!("ide{}-cd{}", i / 2, i % 2)
+}
 
 /// the VNC port this fake QEMU listens on (for query-vnc), and the listeners it holds
 static VNC_PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
@@ -387,6 +397,29 @@ fn qmp_conn(c: Box<dyn ReadWrite>, shared: Arc<Mutex<Shared>>, no_shutdown: bool
                 ),
                 None => send(&mut w, r#"{"return": {"enabled": false}}"#),
             },
+            "query-block" => {
+                let cds = CDS.get().map(|c| c.lock().unwrap().clone()).unwrap_or_default();
+                let list: Vec<Value> = cds
+                    .iter()
+                    .map(|(i, p)| {
+                        json!({ "device": ide_name(*i), "qdev": format!("/machine/unattached/device[{}]", 20 + i),
+                                "removable": true, "inserted": { "file": p.to_string_lossy(), "ro": true } })
+                    })
+                    .collect();
+                send(&mut w, &json!({ "return": list }).to_string());
+            }
+            "blockdev-change-medium" => {
+                let (dev, file) = (s(&args, "device").to_string(), s(&args, "filename").to_string());
+                let mut cds = CDS.get().unwrap().lock().unwrap();
+                match cds.keys().copied().find(|i| ide_name(*i) == dev) {
+                    Some(i) if Path::new(&file).is_file() => {
+                        cds.insert(i, PathBuf::from(file));
+                        send(&mut w, r#"{"return": {}}"#);
+                    }
+                    Some(_) => send(&mut w, r#"{"error": {"class": "GenericError", "desc": "Could not open the file"}}"#),
+                    None => send(&mut w, &format!(r#"{{"error": {{"class": "DeviceNotFound", "desc": "Device '{}' not found"}}}}"#, dev)),
+                }
+            }
             "system_reset" => {
                 shared.lock().unwrap().status = "running".into();
                 send(&mut w, r#"{"return": {}}"#);
@@ -629,6 +662,75 @@ impl Guest {
             self.emit(&format!("WTL LAB_SETUP machine={} n={} as={} script={} state=ok", machine, n, as_, wtl_value(file)));
         }
         Ok(())
+    }
+
+    /// After its steps, like guest/lab.ps1's Watch-LabExec: take `wtl exec` requests from the
+    /// disc in the WTLEXEC drive. A program on a mounted drive "runs" by printing what it is and
+    /// its content (from the disc in that drive now) and exits with FAKE_EXIT=N, else 0.
+    fn exec_loop(&mut self) {
+        let discs = || -> BTreeMap<String, IsoReader> {
+            let cds = CDS.get().map(|c| c.lock().unwrap().clone()).unwrap_or_default();
+            cds.values().filter_map(|p| IsoReader::open(p, true).ok()).map(|r| (r.volid.clone(), r)).collect()
+        };
+        let Some(cfg) = discs().get("WTL_LAB").and_then(|d| d.read("LAB/lab.json")).and_then(|b| serde_json::from_slice::<Value>(b).ok())
+        else {
+            return;
+        };
+        if cfg.get("exec").and_then(Value::as_bool) != Some(true) {
+            return;
+        }
+        let machine = s(&cfg, "machine").to_string();
+        self.emit(&format!("WTL LAB_EXEC_READY machine={}", machine));
+        let mut last = String::new();
+        loop {
+            std::thread::sleep(Duration::from_millis(100));
+            let d = discs();
+            let Some(req) = d.get("WTLEXEC").and_then(|x| x.read("WTLEXEC.JSON")).and_then(|b| serde_json::from_slice::<Value>(b).ok())
+            else {
+                continue;
+            };
+            let id = s(&req, "id").to_string();
+            if id.is_empty() || id == last || !s(&req, "cancel").is_empty() {
+                last = id;
+                continue;
+            }
+            last = id.clone();
+            let (who, path, args) = (s(&req, "as_").to_string(), s(&req, "path").to_string(), s(&req, "args").to_string());
+            self.emit(&format!("WTL LAB_EXEC_START id={} machine={} as={} path={}", id, machine, who, wtl_value(&path)));
+            let letters = req.get("letters").and_then(Value::as_array).cloned().unwrap_or_default();
+            if let Some(l) = letters.iter().filter_map(Value::as_str).find(|l| !d.contains_key(&format!("WTL{}", l))) {
+                self.emit(&format!("WTL LAB_EXEC_DONE id={} machine={} exit=launchfail secs=0.1 | mount {}: no disc", id, machine, l));
+                continue;
+            }
+            let content = if path.len() > 3 && path.as_bytes()[1] == b':' {
+                d.get(&format!("WTL{}", &path[..1])).and_then(|x| x.read(&path[3..].replace('\\', "/")).map(<[u8]>::to_vec))
+            } else {
+                Some(b"(a command on PATH)".to_vec())
+            };
+            let Some(content) = content else {
+                self.emit(&format!(
+                    "WTL LAB_EXEC_DONE id={} machine={} exit=launchfail secs=0.1 | The system cannot find the file specified",
+                    id, machine
+                ));
+                continue;
+            };
+            let text = String::from_utf8_lossy(&content).into_owned();
+            let code = text
+                .split("FAKE_EXIT=")
+                .nth(1)
+                .map(|r| r.chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect::<String>())
+                .unwrap_or_else(|| "0".into());
+            let out =
+                format!("ran {} [{}] as {} on {} (WTL_MACHINE={})\r\n{}", path, args, who, machine, s(&req["env"], "WTL_MACHINE"), text)
+                    .into_bytes();
+            for (seq, chunk) in out.chunks(768).enumerate() {
+                self.emit(&format!("WTL OUTPUT stream=x{}out seq={} | {}", id, seq, b64encode(chunk)));
+            }
+            self.emit(&format!("WTL OUTPUT_END stream=x{}out bytes={} sent={} truncated=0", id, out.len(), out.len()));
+            self.emit(&format!("WTL OUTPUT stream=x{}err seq=0 | {}", id, b64encode(b"to stderr\r\n")));
+            self.emit(&format!("WTL OUTPUT_END stream=x{}err bytes=11 sent=11 truncated=0", id));
+            self.emit(&format!("WTL LAB_EXEC_DONE id={} machine={} exit={} secs=0.3", id, machine, code));
+        }
     }
 
     /// Run this machine's steps (fmt=multi): mount each disc, run each step, report the exit
@@ -1588,6 +1690,71 @@ fn driver(args: &[String]) -> i32 {
         c.has(&outs[i].1, "lab solo (");
         c.has(&outs[i].1, "workgroup, 1 machines");
         c.has(&outs[i].1, "  WS1             single 2019    - running");
+        let i = run(cx, outs, &["restore", "solo"], &[]);
+        c.code(&outs[i].1, 0);
+    });
+
+    scenario(&mut cx, "exec: a command on a running machine; changed and new files on its mount", &|cx, c, outs| {
+        let app = cx.tmp.join("execapp");
+        let _ = std::fs::remove_dir_all(&app);
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("t.bat"), "version one\r\nFAKE_EXIT=0\r\n").unwrap();
+        let conf =
+            cx.cfg("exec.json", "{ \"lab\": \"solo\", \"mount\": { \"X\": \"../execapp\" }, \"steps\": [ { \"run\": \"X:/t.bat\" } ] }\n");
+        // not up yet
+        let i = run(cx, outs, &["exec", "solo", "--", "X:/t.bat"], &[]);
+        c.code(&outs[i].1, 125);
+        c.has(&outs[i].1, "WS1 is not running (wtl up solo");
+        let i = run(cx, outs, &["run", &conf], &[]);
+        c.code(&outs[i].1, 0);
+        let st = cx.state("solo");
+        let iso = IsoReader::open(&st.join("WS1.iso"), true).unwrap();
+        let j: Value = serde_json::from_slice(iso.read("LAB/lab.json").unwrap()).unwrap();
+        c.ok(j["exec"] == json!(true), "the run disc says exec");
+        c.file(&st.join("WS1.exec.json"));
+        // the files as they were: nothing refreshed, the program's output on stdout, its exit
+        let i = run(cx, outs, &["exec", "solo/ws1", "--", "X:/t.bat", "a b", "c"], &[]);
+        let o = &outs[i].1;
+        c.code(o, 0);
+        c.has(o, "ran X:\\t.bat [\"a b\" c] as logon on WS1 (WTL_MACHINE=WS1)");
+        c.has(o, "version one");
+        c.has(o, "to stderr");
+        c.has(o, "[WS1 logon] X:\\t.bat \"a b\" c -> exit 0");
+        c.lacks(o, "refreshed");
+        // a changed file and a new one: X: is refreshed first; the exit code is the program's
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(app.join("t.bat"), "version two, longer\r\nFAKE_EXIT=4\r\n").unwrap();
+        std::fs::write(app.join("new.bat"), "brand new\r\n").unwrap();
+        let i = run(cx, outs, &["exec", "solo", "--as", "system", "--", "X:/t.bat"], &[]);
+        let o = &outs[i].1;
+        c.code(o, 4);
+        c.has(o, "WS1 mount X: <- ");
+        c.has(o, "(refreshed");
+        c.has(o, "version two, longer");
+        c.has(o, "as system on WS1");
+        let i = run(cx, outs, &["exec", "solo", "--as", "admin2", "--", "X:/new.bat"], &[]);
+        c.code(&outs[i].1, 0);
+        c.has(&outs[i].1, "brand new");
+        c.has(&outs[i].1, "as user on WS1");
+        c.lacks(&outs[i].1, "refreshed");
+        // a file that is not there; an unknown user; a machine the lab does not have
+        let i = run(cx, outs, &["exec", "solo", "--", "X:/nope.exe"], &[]);
+        c.code(&outs[i].1, 127);
+        c.has(&outs[i].1, "could not start it: The system cannot find the file specified");
+        let i = run(cx, outs, &["exec", "solo", "--as", "nobody", "--", "cmd"], &[]);
+        c.code(&outs[i].1, 125);
+        c.has(&outs[i].1, "--as nobody: not a lab user (system, logon, tester, admin2)");
+        let i = run(cx, outs, &["exec", "solo/WS9", "--", "cmd"], &[]);
+        c.code(&outs[i].1, 125);
+        c.has(&outs[i].1, "solo has no machine WS9");
+        // the old discs are deleted as new ones go in
+        let isos: Vec<String> = std::fs::read_dir(&st)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".exec-") || n.starts_with("mount-"))
+            .collect();
+        c.ok(isos.len() == 2, format!("one exec disc and one mount disc left: {:?}", isos));
         let i = run(cx, outs, &["restore", "solo"], &[]);
         c.code(&outs[i].1, 0);
     });

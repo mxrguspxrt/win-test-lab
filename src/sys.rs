@@ -15,6 +15,11 @@ pub fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::SeqCst)
 }
 
+/// Forget a Ctrl-C that has been handled, so the next one is seen again.
+pub fn reset_interrupted() {
+    INTERRUPTED.store(false, Ordering::SeqCst);
+}
+
 /// Ctrl-C / SIGTERM only set a flag; the waits poll it and stop cleanly.
 pub fn install_interrupt_handler() {
     let _ = ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::SeqCst));

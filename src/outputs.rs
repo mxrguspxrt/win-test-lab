@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 /// One OUTPUT chunk. The guest sends [Convert]::ToBase64String output, so standard
 /// base64; characters outside the alphabet (serial junk, CR) are dropped first, as
 /// Python's lenient b64decode did. A chunk that still does not decode counts as missing.
-fn decode_chunk(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_chunk(text: &str) -> Option<Vec<u8>> {
     let clean: String = text.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')).collect();
     base64::engine::general_purpose::STANDARD.decode(clean).ok()
 }

@@ -87,6 +87,7 @@ Read [SPEC.md](../SPEC.md) for the design and [docs/CONFIG.md](CONFIG.md) for th
     src/build.rs             `wtl build-image`: an unattended Windows install
     src/labdef.rs            LabDef/RunDef (raw serde) -> Lab/Run (resolved, validated)
     src/labrun.rs            MultiLab: 0 state, boot, control + mount discs, steps, result.json
+    src/labrun/exec.rs       `wtl exec`: the exec drive, refreshed mounts, QMP disc changes
     src/qemu.rs              Env (WTL_* settings) and the QEMU argv
     src/{qmp,serialwait,outputs,mkiso,winiso,oslist,sys,util,logx,pyjson,schema,sha256}.rs
     tests/fake_lab.rs        end-to-end suite; one binary that is the test driver, a fake

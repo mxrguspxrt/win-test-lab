@@ -46,8 +46,13 @@ pub enum Cmd {
     Run(Target),
     /// stop the VMs and throw away everything since the 0 state (~1 s)
     Restore(Target),
-    /// boot the lab from its 0 state without running anything (the VMs stay up)
+    /// boot the lab from its 0 state without running anything (the VMs stay up); with a
+    /// CONFIG, its lab with the CONFIG's folders mounted (for wtl exec)
     Up(Target),
+    /// run one command on a machine of a lab that is up (after wtl up or wtl run) and print its
+    /// output; the mounted drives are refreshed from their host folders first, so a file you
+    /// changed or added there is what runs. Exit: the command's own exit code
+    Exec(Exec),
     /// power the VMs off (changes kept until the next run / restore)
     #[command(visible_alias = "down")]
     Stop(Target),
@@ -76,6 +81,35 @@ pub enum Cmd {
     /// make DIR (default: the current folder) a home: writes DIR/wtl.json, so `wtl` run in
     /// DIR or below keeps its ISOs, images and 0 states there
     Init(Init),
+}
+
+/// `wtl exec LAB[/MACHINE] [--as WHO] [--timeout S] -- PROGRAM [ARGS...]`
+#[derive(clap::Args, Debug)]
+#[command(after_help = "Exit: the command's exit code; 124 it ran past --timeout and was stopped, 125 wtl exec itself failed \
+(the lab is not up, ...), 127 the command could not be started, 130 stopped with Ctrl-C.
+
+  wtl run smoke.json                           # boot, mount ./build as X:, run the steps; the VMs stay up
+  wtl exec single-win11 -- X:/smoke.exe --fast # after changing ./build: X: is refreshed, then smoke.exe runs
+  wtl exec school/CL1 --as system -- ipconfig /all")]
+pub struct Exec {
+    /// LAB, an environment, or LAB/MACHINE (a lab with several machines needs the machine);
+    /// also a run CONFIG (its lab)
+    #[arg(value_name = "LAB[/MACHINE]")]
+    pub target: String,
+    /// who runs it: logon (the machine's logged-on user, its desktop; the default), system,
+    /// or another lab user
+    #[arg(long = "as", value_name = "WHO")]
+    pub as_: Option<String>,
+    /// seconds it may run; then it is stopped and wtl exec exits 124
+    #[arg(long, value_name = "S", default_value_t = 600, value_parser = positive_int)]
+    pub timeout: i64,
+    /// do not refresh the mounted drives from their host folders first
+    #[arg(long)]
+    pub no_refresh: bool,
+    /// the program: a path in the guest (X:/app/test.exe; .ps1, .bat, .cmd and .msi run as in a
+    /// step) or a command on its PATH (ipconfig, cmd), then its arguments
+    #[arg(value_name = "PROGRAM [ARGS]", required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
 }
 
 /// `wtl rm ENV`
@@ -189,6 +223,7 @@ fn run_cli(cmd: &Cmd) -> Result<i32> {
         }
         Cmd::List => return Ok(labrun::list()),
         Cmd::Rm(r) => return Ok(labrun::remove_env(&r.name)),
+        Cmd::Exec(x) => return Ok(exec(x)),
         Cmd::Run(t) => ("run", t),
         Cmd::Restore(t) => ("restore", t),
         Cmd::Up(t) => ("up", t),
@@ -238,10 +273,17 @@ fn run_cli(cmd: &Cmd) -> Result<i32> {
     }
     // the other commands take a LAB name, an environment, a lab .json file, or a run config
     // (which names its lab); `status` also LAB/MACHINE
+    // `up CONFIG`: the run file too, for its mounts
+    let mut up_config: Option<PathBuf> = None;
     let (lab_file, lab, env) = if is_file {
         let p = util::canon(Path::new(target));
         match labrun::load_run(&p, None) {
-            Ok((lab_file, lab, _, env)) => (lab_file, Some(lab), env),
+            Ok((lab_file, lab, _, env)) => {
+                if cmd == "up" {
+                    up_config = Some(p.clone());
+                }
+                (lab_file, Some(lab), env)
+            }
             // a run config that does not load (e.g. a required var is not set): say why
             Err(e) if is_run_config(&p) => return Err(e.context("config error")),
             Err(_) => (p, None, None), // not a run config: treat it as a lab file
@@ -284,7 +326,64 @@ fn run_cli(cmd: &Cmd) -> Result<i32> {
     } else {
         (lab_file, lab, env)
     };
+    if let Some(config) = up_config {
+        // the run file again, against the environment if one was made (its ${WTL_HOST_*})
+        let made = env.as_ref().map(|(n, _)| n.clone());
+        let (lab_file, lab, run, env) = labrun::load_run(&config, made.as_deref()).context("config error")?;
+        return Ok(labrun::run(cmd, &lab_file, Some(config), Some(run), lab, &opts, env));
+    }
     Ok(labrun::run(cmd, &lab_file, None, None, lab, &opts, env))
+}
+
+/// `wtl exec`: find the lab (or environment) and the machine, then run the command there.
+fn exec(x: &Exec) -> i32 {
+    let found = (|| -> Result<_> {
+        let target = x.target.as_str();
+        if Path::new(target).is_file() {
+            let p = util::canon(Path::new(target));
+            return match labrun::load_run(&p, None) {
+                Ok((lab_file, lab, _, env)) => Ok((lab_file, lab, env, None)),
+                Err(e) if is_run_config(&p) => Err(e.context("config error")),
+                // not a run config: a lab file
+                Err(_) => Ok((p.clone(), labrun::load_lab(&p).context("lab error")?, None, None)),
+            };
+        }
+        let (name, machine) = match target.rsplit_once('/') {
+            Some((n, m)) if !n.is_empty() && !m.is_empty() => (n, Some(m.to_string())),
+            _ => (target, None),
+        };
+        if !util::is_safe_name(name) {
+            bail!("bad lab name {:?}", name);
+        }
+        let home = Home::resolve()?;
+        let (lab_file, lab, env) = match assets::lab_file(&home, name)? {
+            Some(f) => {
+                let lab = labrun::load_lab(&f).context("lab error")?;
+                (f, lab, None)
+            }
+            None => match labrun::open_env(&home, name)? {
+                Some((lab_file, lab, env)) => (lab_file, lab, Some(env)),
+                None => bail!("no lab or environment {} (wtl list shows the ones with a 0 state)", name),
+            },
+        };
+        Ok((lab_file, lab, env, machine))
+    })();
+    let (lab_file, lab, env, machine) = match found {
+        Ok(f) => f,
+        Err(e) => {
+            err(&format!("{:#}", e));
+            return labrun::EXIT_ERROR;
+        }
+    };
+    let opts = RunOpts { machine, ..Default::default() };
+    let req = labrun::ExecReq {
+        as_: x.as_.clone(),
+        program: x.command[0].clone(),
+        args: x.command[1..].to_vec(),
+        timeout: x.timeout,
+        refresh: !x.no_refresh,
+    };
+    labrun::run_exec(&lab_file, lab, &opts, env, &req)
 }
 
 /// Does this JSON file look like a run config (a `lab` or `extends` key, no `machines`)?

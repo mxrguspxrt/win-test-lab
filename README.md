@@ -25,6 +25,7 @@ a fresh Windows on every run.
 ## Contents
 
 - [Quick start](#quick-start)
+- [Run a command on a machine that is up: wtl exec](#run-a-command-on-a-machine-that-is-up-wtl-exec)
 - [Tested](#tested)
 - [Lab files and run files](#lab-files-and-run-files)
 - [Environments: copies of a lab](#environments-copies-of-a-lab)
@@ -93,6 +94,41 @@ The results are in the lab's state folder, `runs/<time>/`: `result.json` (every 
 machine, user, exit code and duration), each step's output, and a screenshot of each machine.
 `wtl` exits with 0 when every step passed, 1 when a step failed, 2 on a lab error and 3 on a
 timeout, so it fits in a script or CI.
+
+## Run a command on a machine that is up: wtl exec
+
+After `wtl run` the VMs keep running, and `wtl up CONFIG` boots a lab with a run file's folders
+mounted without running its steps. `wtl exec` runs one command on such a machine and prints its
+output as it comes. Before it runs, every mounted drive whose host folder changed is made again,
+so a file you changed or added in `./build` is what runs:
+
+```
+wtl run smoke.json                              # or: wtl up smoke.json
+# ... change ./build/smoke.exe, add ./build/extra.ps1 ...
+wtl exec single-win11 -- X:/smoke.exe --fast    # X: refreshed, then smoke.exe runs
+wtl exec single-win11 -- X:/extra.ps1
+wtl exec school/CL1 --as system -- ipconfig /all
+```
+
+```
+wtl exec LAB[/MACHINE] [--as logon|system|USER] [--timeout S] [--no-refresh] -- PROGRAM [ARGS...]
+```
+
+- `LAB` is a lab, an environment or a run file; a lab with several machines needs
+  `LAB/MACHINE`.
+- `PROGRAM` is a path in Windows (`X:/app/test.exe`; `.ps1`, `.bat`, `.cmd` and `.msi` run as
+  in a step) or a command on its PATH (`ipconfig`, `cmd`).
+- `--as`: the machine's logged-on user (`logon`, the default, on its desktop), `system`, or
+  another lab user. `--timeout`: seconds it may run (default 600).
+- The command's stdout and stderr go to `wtl`'s, and `wtl exec` exits with the command's exit
+  code: 124 means it was still running at `--timeout` and was stopped, 125 that `wtl exec`
+  itself failed (e.g. the lab is not up), 127 that the command could not be started, 130 that it
+  was stopped with Ctrl-C. The run file's variables and `WTL_MACHINE`, `WTL_ENVIRONMENT`, ... are
+  in its environment.
+
+It works on Server 2012 R2 and newer (not on the 2003 and 2008 R2 machines), in a lab started by
+this `wtl` (an older one: `wtl restore LAB`, then `wtl up` again). How it gets into the
+running Windows: [SPEC.md](https://github.com/mxrguspxrt/win-test-lab/blob/main/SPEC.md#wtl-exec).
 
 ## Tested
 
@@ -348,6 +384,10 @@ a key in `wtl.json` or the user config file (paths there are relative to that fi
                             (--lab ENV: in that environment; --new: in a fresh one,
                             with --rename too, and --rm to delete it afterwards)
     wtl up LAB              boot the lab from its 0 state and leave it running
+    wtl up CONFIG           the same for a run file's lab, with its folders mounted (no steps)
+    wtl exec LAB[/MACHINE] -- PROGRAM [ARGS]
+                            run one command on a machine that is up; mounted drives are
+                            refreshed first; exit = the command's (--as WHO, --timeout S)
     wtl up LAB --new        make a new environment of the lab (--name N, --note TEXT,
                             --rename KEY=NAME|KEY|all: real new computer names)
     wtl list                every lab and environment: id, running or off, note

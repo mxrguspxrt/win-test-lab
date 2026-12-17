@@ -17,6 +17,7 @@ For using the lab see [README.md](README.md) and [docs/CONFIG.md](docs/CONFIG.md
       src/sha256.rs        SHA-256 for `wtl check-iso --sha256`
       src/labdef.rs        the JSON lab / run formats, validation, JSON Schema
       src/labrun.rs        the runner: 0 state, boot, control discs, steps, results
+      src/labrun/exec.rs   `wtl exec`: a command on a machine that is up (the exec drive)
       src/qemu.rs          WTL_* settings and the QEMU command line (x64 and arm64)
       src/qmp.rs           QEMU monitor client (status, powerdown, quit, screendump -> PNG)
       src/serialwait.rs    wait for WTL events in a serial log
@@ -282,6 +283,51 @@ machine the decoded `stepNout/err.txt`, `serial.log`, `screen.png`. The VMs keep
 Exit codes: 0 all steps passed, 1 a step failed, 2 lab error (bad config, `LAB_FAIL`, a VM
 exited, an `ERROR` event; a screenshot `<machine>-fail.png` is taken), 3 timeout.
 
+`wtl up CONFIG` boots the run file's lab the same way, with the run's mount discs on the
+machines that have steps and a run block whose `steps` is empty: lab.ps1 assigns the drive
+letters and sends `LAB_RUN_DONE steps=0`.
+
+## wtl exec
+
+`wtl exec LAB[/MACHINE] -- PROGRAM [ARGS]` runs one command on a machine that is up. The host
+can reach a booted guest only through its discs, so a run or `up` gives every machine (not the
+2003 / 2008 R2 ones, whose guest scripts take no requests) one more CD drive after its mount
+drives, the **exec drive**, with a disc labelled `WTLEXEC` (`<machine>.exec-0.iso`) whose
+`WTLEXEC.JSON` is `{"id": ""}`, and sets `exec: true` on its control disc. Where the CD-ROM slots
+run out (legacy IDE: 4 in all, q35: 6) the drive is left out with a warning.
+`<machine>.exec.json` in the state folder records the disc in the exec drive and, per mounted
+drive, its letter, host folder, disc and a fingerprint of the folder (each file's path, size
+and modification time).
+
+lab.ps1, once its steps are done (or at once on `up`), does not return to the agent: it sends
+`LAB_EXEC_READY` and polls the CD drives every second for a `WTLEXEC.JSON` with a new id (the
+one in the drive when it starts, e.g. after a reboot, is not run again). `wtl exec`:
+
+1. checks the VM runs and has an exec drive; takes `<machine>.exec.lock` (one exec per machine);
+   waits for `LAB_EXEC_READY` after the machine's last `AGENT_START`;
+2. for each mounted drive whose folder's fingerprint changed: writes a new disc
+   (`mount-<machine>-<L>.<id>.iso`) and puts it in that drive with QMP `blockdev-change-medium`
+   (the drive found with `query-block` by the disc it holds; `force` if the guest locked the
+   tray); the old disc file is deleted;
+3. writes the request on a new exec disc (`<machine>.exec-<id>.iso`) and puts it in the exec
+   drive: `{"id", "path", "args", "as_": "logon|system|user", "user", "password", "timeout",
+   "letters": [every mounted drive], "env": {the run's vars, WTL_ENVIRONMENT, ..., WTL_HOST_*}}`
+   (ASCII; `path` with `\` for a drive path; `args` quoted for CommandLineToArgvW);
+4. follows the serial log: `LAB_EXEC_START` within 120 s (else an empty request goes back in,
+   so the command is not run later), then `OUTPUT stream=x<id>out|x<id>err` chunks written to
+   its stdout / stderr as they come, then `LAB_EXEC_DONE`.
+
+The guest asks the SYSTEM worker to assign each drive letter again (`mount`; a CD-ROM keeps its
+letter when its disc changes, so this is a check), then runs the command as a step runs: `logon`
+in its own session, `system` and `user` through the worker, whose request it writes itself so it
+can send the output files' new bytes every 250 ms while it waits (up to 8 MiB per stream). At
+`timeout` a `logon` command is stopped; the worker stops the others. Ctrl-C in `wtl exec` puts
+`{"id": "<id>c", "cancel": "<id>"}` in the exec drive: a `logon` command is stopped
+(`exit=cancelled`); a `system` / `user` one belongs to SYSTEM and runs on until its timeout.
+
+Exit codes: the command's (on Linux and macOS a code outside 0-255 is 1), 124 timeout, 125
+`wtl exec` itself failed, 127 `launchfail`, 130 Ctrl-C.
+
 ## The control disc's lab.json
 
 Pure ASCII (PowerShell 4 reads it without a BOM), one per machine:
@@ -306,6 +352,7 @@ Pure ASCII (PowerShell 4 reads it without a BOM), one per machine:
    "wait": 120,
    "env": {"WTL_OS": "2019", "WTL_ENVIRONMENT": "school-k7q3", "WTL_ENVIRONMENT_ID": "4b91d07c",
            "WTL_MACHINE": "CL1", "WTL_RUN_ID": "20261124-101500-4b91d07c"} },
+ "exec": true,
  "rename": null | {"from": "CL1", "to": "CL1-EXP42", "ca": false, "ca_name": "LAB-ROOT-CA", "admin": false,
                    "dhcp": false, "iis_site_path": "", "reenroll": true, "reenroll_user": false,
                    "peers": {"CL1": "CL1-EXP42"}}
@@ -421,6 +468,10 @@ Values with characters outside `A-Za-z0-9._~:\/+,@()-` are URL-escaped. Lines wi
 | `LAB_STEP machine= as= n= script= exit=N\|running\|timeout\|launchfail secs=` | lab.ps1 | a step finished |
 | `LAB_RUN_DONE machine= steps=` | lab.ps1 | all of this machine's steps finished |
 | `LAB_FAIL \| message (line N)` | lab.ps1 | the lab script failed; ends the run with exit 2 |
+| `LAB_EXEC_READY machine=` | lab.ps1 | waiting for `wtl exec` requests on the exec drive |
+| `LAB_EXEC_START id= machine= as= path=` | lab.ps1 | took the request `id` |
+| `OUTPUT stream=x<id>out\|x<id>err seq=N \| base64` | lab.ps1 | its output, sent while it runs |
+| `LAB_EXEC_DONE id= machine= exit=N\|timeout\|launchfail\|cancelled secs= [\| text]` | lab.ps1 | it ended |
 
 Build phase: `LOG`, `WU_ROUND`, `WU_GAVEUP`, `BUILD_DONE`, `BUILD_FAIL`.
 

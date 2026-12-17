@@ -31,6 +31,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+mod exec;
+pub use exec::{run_exec, ExecReq, EXIT_CANCELLED, EXIT_ERROR, EXIT_LAUNCH, EXIT_TIMEOUT};
+
 /// Administratively-scoped IPv4 multicast group for the lab LAN (239.0.0.0/8 is site-local
 /// and never routed off the host). Labs are isolated by their unique `lan_port`, not the group.
 const LAN_GROUP: &str = "239.77.30.1";
@@ -94,6 +97,9 @@ struct LabJson<'a> {
     run: Option<LabRun<'a>>,
     /// the boot that renames an environment's machines (null otherwise)
     rename: Option<LabRename<'a>>,
+    /// the machine has an exec drive (a run or `up`): once its steps are done, lab.ps1 waits
+    /// for `wtl exec` requests on it (SPEC.md, "wtl exec")
+    exec: bool,
 }
 
 /// One machine's part of renaming an environment (`wtl up LAB --new --rename`): from its
@@ -1538,7 +1544,7 @@ impl MultiLab {
         })
     }
 
-    fn make_cd(&self, vm: &Vm, out: &Path, build: bool) -> Result<()> {
+    fn make_cd(&self, vm: &Vm, out: &Path, build: bool, exec: bool) -> Result<()> {
         let stage = self.st(&format!("cd-{}", vm.name));
         let _ = std::fs::remove_dir_all(&stage);
         let labdir = stage.join("LAB");
@@ -1568,14 +1574,16 @@ impl MultiLab {
 
         // who this machine is, for the step variables: on every disc but the build's and the
         // rename's (a 0 state stays anonymous)
-        let inst = if build || self.renaming { None } else { Some(self.instance()) };
+        let anonymous = build || self.renaming;
         let rename = self.rename_block(vm);
-        // the run block (only on a real run, never during the build or `up`)
-        let run = if !build && self.cmd == "run" && vm.has_steps() {
+        // the run block: a real run's steps and drives; `up CONFIG` only mounts the drives (never
+        // during the build)
+        let run = if !anonymous && (self.cmd == "run" || self.cmd == "up") && vm.has_steps() {
             let mounts = vm.mounts.iter().map(|(l, h)| LabMount { host: h, letter: l }).collect();
             let steps = vm
                 .steps
                 .iter()
+                .filter(|_| self.cmd == "run")
                 .map(|(n, s)| {
                     let (as_, user, password) = self.step_identity(vm, s);
                     LabStep {
@@ -1591,16 +1599,7 @@ impl MultiLab {
                 })
                 .collect();
             let mut env: IndexMap<String, String> = self.run_vars.iter().map(|v| (v.name.clone(), v.value.clone())).collect();
-            if let Some(i) = &inst {
-                env.insert("WTL_ENVIRONMENT".into(), i.environment.clone());
-                env.insert("WTL_ENVIRONMENT_ID".into(), i.id.clone());
-                env.insert("WTL_MACHINE".into(), vm.name.clone());
-                env.insert("WTL_RUN_ID".into(), self.run_id.clone());
-                env.insert("WTL_HOSTNAME".into(), vm.hostname.clone());
-                for v in &self.vms {
-                    env.insert(format!("WTL_HOST_{}", host_var(&v.name)), v.hostname.clone());
-                }
-            }
+            env.extend(self.instance_env(vm));
             Some(LabRun { mounts, steps, wait: self.wait_s, env })
         } else {
             None
@@ -1664,6 +1663,7 @@ impl MultiLab {
             setup,
             run,
             rename,
+            exec,
         };
         write_file(&labdir.join("lab.json"), pyjson::dumps_indent(&j, 1))?;
         mkiso::make_iso(&stage, out, "WTL_LAB").with_context(|| format!("mkiso {} failed", vm.name))?;
@@ -1696,6 +1696,23 @@ impl MultiLab {
             out.push(LabSetup { file: &s.run, args: s.args.as_deref().unwrap_or(""), as_, user, password });
         }
         Ok(out)
+    }
+
+    /// What every step (and `wtl exec` command) on `vm` knows about where it runs:
+    /// WTL_ENVIRONMENT, WTL_ENVIRONMENT_ID, WTL_MACHINE, WTL_RUN_ID (empty outside `wtl run`),
+    /// WTL_HOSTNAME and WTL_HOST_<KEY> of every machine.
+    fn instance_env(&self, vm: &Vm) -> IndexMap<String, String> {
+        let i = self.instance();
+        let mut env = IndexMap::new();
+        env.insert("WTL_ENVIRONMENT".into(), i.environment.clone());
+        env.insert("WTL_ENVIRONMENT_ID".into(), i.id.clone());
+        env.insert("WTL_MACHINE".into(), vm.name.clone());
+        env.insert("WTL_RUN_ID".into(), self.run_id.clone());
+        env.insert("WTL_HOSTNAME".into(), vm.hostname.clone());
+        for v in &self.vms {
+            env.insert(format!("WTL_HOST_{}", host_var(&v.name)), v.hostname.clone());
+        }
+        env
     }
 
     /// How a step runs on a machine: ("system"|"logon"|"user", user, password). A user that
@@ -1868,11 +1885,18 @@ impl MultiLab {
         let cd = self.st(&format!("{}.iso", name));
         let disk = if build || self.renaming { self.zero_disk(name) } else { self.run_disk(name) };
         let mut cds = vec![cd.clone()];
-        self.make_cd(&self.vms[vm_idx], &cd, build)?;
-        // mount discs only matter on a real run
-        if !build && self.cmd == "run" {
+        // mount discs: a real run's, and `up CONFIG`'s (for wtl exec)
+        let live = !build && !self.renaming && (self.cmd == "run" || self.cmd == "up");
+        if live {
             cds.extend(self.make_mount_isos(&self.vms[vm_idx])?);
         }
+        // the exec drive, last (wtl exec)
+        let exec = live && self.exec_drive_fits(&self.vms[vm_idx], cds.len() + 1);
+        let _ = std::fs::remove_file(self.st(&exec::state_file(name)));
+        if exec {
+            cds.push(self.exec_boot(&self.vms[vm_idx])?);
+        }
+        self.make_cd(&self.vms[vm_idx], &cd, build, exec)?;
         self.media.insert(name.to_string(), (disk.clone(), cds.clone()));
         self.start_vm(&self.vms[vm_idx], disk, cds, true)?;
         if first {
@@ -2105,7 +2129,7 @@ impl MultiLab {
         if let Ok(rd) = std::fs::read_dir(&self.state) {
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().into_owned();
-                if n.starts_with("mount-") && n.ends_with(".iso") {
+                if (n.starts_with("mount-") || n.contains(".exec")) && (n.ends_with(".iso") || n.ends_with(".exec.json")) {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
