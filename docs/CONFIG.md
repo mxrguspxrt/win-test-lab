@@ -116,9 +116,11 @@ A **machine**:
 | `ip` | DC `.10`, the others `.20`, `.21`, ... in file order | Static IP on the lab LAN: a full `a.b.c.d`, or just the last octet (`"55"` = `<subnet>.55`). Needs `network`. |
 | `hostname` | the machine's key | Its Windows computer name, when it is not the key: 1-15 of `A-Z 0-9 -`, unique, not the domain's NetBIOS name. Set during the build; run files still name the machine by its key. (For copies with other names, `wtl up LAB --new --rename`.) |
 
-A machine's Windows install comes from a base image: `images/<os>-dc.qcow2` for the DC,
-`images/<os>-client.qcow2` for every other machine (machines with the same OS share it).
-Missing images are installed automatically by the first run.
+A machine's Windows install comes from a base image, `images/<os>.qcow2`, one per OS for every
+role: the image is generalized (sysprep), so each machine gets its own SID when its 0 state is
+built and a DC and its members can share it. Missing images are installed automatically by the
+first run. (The VHD-imported 2003 and 2008 R2, and images an older wtl built, use
+`images/<os>-dc.qcow2` / `images/<os>-client.qcow2`.)
 
 ### Roles
 

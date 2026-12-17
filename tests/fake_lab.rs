@@ -1582,23 +1582,20 @@ fn driver(args: &[String]) -> i32 {
         let i = run(cx, outs, &["prepare", "fresh"], &[]);
         let o = &outs[i].1;
         c.code(o, 0);
-        c.has(o, "installing Windows for: 2016-dc 2016-client (unattended; no updates");
-        c.has(o, "[2016-dc] installing 2016 into 2016-dc.qcow2");
-        c.has(o, "[2016-client] installing 2016 into 2016-client.qcow2");
+        c.has(o, "installing Windows for: 2016 (unattended; no updates");
+        c.has(o, "[2016] installing 2016 into 2016.qcow2");
         c.has(o, "0 state saved for lab fresh (3 machines)");
-        // two members on the same OS share one client image: one build per image
+        // the DC and both members share one (generalized) image: one build
         let calls = std::fs::read_to_string(cx.root.join("images/build-calls.log")).unwrap_or_default();
-        let mut lines: Vec<&str> = calls.lines().collect();
-        lines.sort();
-        c.ok(
-            lines
-                == [
-                    "2016 --name 2016-client --computer-name CL2016 --no-updates",
-                    "2016 --name 2016-dc --computer-name DC2016 --no-updates",
-                ],
-            format!("image builder calls: {:?}", lines),
-        );
-        c.file(&cx.state("fresh").join("build-2016-dc.log"));
+        let lines: Vec<&str> = calls.lines().collect();
+        c.ok(lines == ["2016 --name 2016 --computer-name WTL-2016 --no-updates"], format!("image builder calls: {:?}", lines));
+        c.file(&cx.state("fresh").join("build-2016.log"));
+        for vm in ["DC", "A", "B"] {
+            c.content(
+                &cx.state("fresh").join(format!("{}-0.qcow2", vm)),
+                format!("QFI\u{fb} fake qcow2 backing={}\n", cx.root.join("images/2016.qcow2").display()).as_bytes(),
+            );
+        }
         // already there: a second prepare after a rebuild does not install again
         let _ = run(cx, outs, &["rebuild", "fresh"], &[]);
         let i = run(cx, outs, &["prepare", "fresh"], &[]);
@@ -1951,7 +1948,8 @@ fn driver(args: &[String]) -> i32 {
             c.has(o, &format!("lab {}: domain corp.test", st));
             // the steps only name X:, but Y: (the build output) is mounted too
             c.file(&dir.join("mount-SRV1-Y.iso"));
-            // a 2012 DC and a 2019 member: images 2012-dc and 2019-client
+            // a 2012 DC and a 2019 member: the per-role images an older wtl built (2012-dc,
+            // 2019-client) are used while there is no 2012 / 2019 image
             c.content(
                 &dir.join("DC1-0.qcow2"),
                 format!("QFI\u{fb} fake qcow2 backing={}\n", cx.root.join("images/2012-dc.qcow2").display()).as_bytes(),

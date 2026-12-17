@@ -350,11 +350,24 @@ impl Vm {
 /// a Windows guest of another CPU (x64 on an Apple Silicon Mac) several times slower.
 const EMULATED_SLOWDOWN: u32 = 6;
 
-/// The base image name for a machine: `<os>-dc` for a domain controller, `<os>-client` for
-/// any other machine (a member server, a client, a workgroup machine). Any OS key works with
-/// either role, so e.g. a 2012 DC and a 2019 member use `2012-dc` and `2019-client`.
-fn base_name(vm: &Vm) -> String {
-    format!("{}-{}", vm.os.key, if vm.role == Role::Dc { "dc" } else { "client" })
+/// The base image name for a machine (`<images>/<name>.qcow2`). An OS installed from an ISO
+/// has one image, `<os>`, for every role: the build generalizes it (sysprep), so each machine
+/// gets its own SID on its first boot, and a DC and its members can share it. A VHD import
+/// (2003, 2008 R2) is not generalized and keeps an image per role, `<os>-dc` for a domain
+/// controller and `<os>-client` for any other machine: a member whose SID is the domain's (the
+/// DC's) cannot join. An `<os>-dc` / `<os>-client` image an older wtl built is still used for
+/// its role while there is no `<os>` image, so it is not installed again.
+fn base_name(vm: &Vm, images: &Path) -> String {
+    let per_role = format!("{}-{}", vm.os.key, if vm.role == Role::Dc { "dc" } else { "client" });
+    if vm.os.is_vhd() {
+        return per_role;
+    }
+    let shared = vm.os.key.clone();
+    let has = |n: &str| images.join(format!("{}.qcow2", n)).is_file();
+    if !has(&shared) && has(&per_role) {
+        return per_role;
+    }
+    shared
 }
 
 /// The lab's name if LAB_FILE is a named lab: `<home>/labs/NAME.json`, or a built-in lab's copy
@@ -1456,10 +1469,9 @@ impl MultiLab {
 
     // ---------------------------------------------------------------- discs
 
-    /// The Windows install a machine boots from: images/<os>-dc.qcow2 for the DC,
-    /// images/<os>-client.qcow2 for a member. Machines with the same OS and role share one.
+    /// The Windows install a machine boots from: images/<os>.qcow2 (see [`base_name`]).
     fn base_image(&self, vm: &Vm) -> PathBuf {
-        self.env.images_dir.join(format!("{}.qcow2", base_name(vm)))
+        self.env.images_dir.join(format!("{}.qcow2", base_name(vm, &self.env.images_dir)))
     }
 
     /// Install Windows for every missing base image (`wtl build-image`, in parallel; one build
@@ -1467,13 +1479,18 @@ impl MultiLab {
     fn build_bases(&self) -> Result<()> {
         let mut builds: Vec<BaseBuild> = Vec::new();
         for vm in &self.vms {
-            let image = base_name(vm);
+            let image = base_name(vm, &self.env.images_dir);
             if self.base_image(vm).is_file() || builds.iter().any(|b| b.image == image) {
                 continue;
             }
-            // the computer name baked into the image; the lab renames each machine to its key
-            let prefix = if vm.role == Role::Dc { "DC" } else { "CL" };
-            builds.push(BaseBuild::new(&image, &vm.os.key, &image, &format!("{}{}", prefix, vm.os.key).to_uppercase()));
+            // the computer name of the build; the lab renames each machine to its own (a
+            // generalized image gives each machine a random one first)
+            let computer = if vm.os.is_vhd() {
+                format!("{}{}", if vm.role == Role::Dc { "DC" } else { "CL" }, vm.os.key)
+            } else {
+                format!("WTL-{}", vm.os.key)
+            };
+            builds.push(BaseBuild::new(&image, &vm.os.key, &image, &computer.to_uppercase()));
         }
         build_base_images(&self.vars, &self.state, &builds, self.updates, self.show, &|s| self.nap(s))?;
         let missing: Vec<String> =

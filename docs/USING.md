@@ -24,7 +24,7 @@ file, or run `wtl init` in a folder (see the README, "Where the data lives").
 
 | what | when | time |
 |------|------|------|
-| install Windows into a base image (one per OS and role: `2019-client`, `2012-dc`, ...) | once per machine, the first time a lab needs it | 10-30 min each, in parallel (hours with `--updates`) |
+| install Windows into a base image (one per OS: `2019`, `win11`, ...) | once per OS, the first time a lab needs it | 10-30 min each, in parallel (hours with `--updates`) |
 | build the lab's 0 state (rename, domain, join, users, autologon) | once per lab, and after `wtl rebuild` | 3-5 min (workgroup) to ~20 min (AD) |
 | a run: boot from the 0 state, run your steps | every time | 1-3 min + your steps |
 
@@ -252,7 +252,8 @@ so CI jobs only pay for the run itself. Runs of the same lab must not overlap: g
   ISOs and builds its own base images; images and 0 states are never shared or checked in.
 - **Evaluation licenses expire**: Windows Server evaluations run 180 days, Windows 10/11
   Enterprise evaluations 90 days, counted from the base image's install. Rebuild the base
-  images (delete `<os>-*.qcow2` in the images folder) before they run out.
+  images (delete `<os>.qcow2`, and any older `<os>-*.qcow2`, in the images folder) before they
+  run out.
 - **Disk**: about 10 GB per base image, a few GB per lab 0 state, and up to the guest's
   growth per run (thrown away by `wtl restore`); 60 GB free is a comfortable minimum.
 - **RAM and CPU**: 4 GB and 2 vCPUs per machine by default (3 GB for a DC), so a 3-machine lab

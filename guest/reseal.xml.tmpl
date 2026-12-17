@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  win-test-lab reseal answer file: what a base image does on its next boot, after the build ran
+  `sysprep /generalize /oobe` with it (guest/setup.ps1, Complete-Build). Every machine booted
+  from the image therefore runs specialize + OOBE once (in its 0-state build) and gets its own
+  machine SID, so one image per OS serves a domain controller and its members alike: a member
+  whose SID equals the domain's (the DC's) cannot join.
+  Rendered by `wtl build-image` (placeholders PASSWORD, ARCH = amd64 or arm64, and the
+  Server-only elements SERVER_SPECIALIZE and SERVER_OOBE, empty for Windows 10/11) into the
+  build disc as WTL\reseal.xml.
+   - generalize: keep the installed drivers (arm64's virtio drivers, the same QEMU devices as
+     the lab's) and do not use up a licensing rearm (evaluation media have few).
+   - specialize: a random computer name; the lab renames each machine to its own name.
+   - oobeSystem: as the install's answer file: the Administrator, its password and automatic
+     logon. HKLM Run "WTL-Agent" (set by the build) then starts the agent at that logon.
+-->
+<unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+
+  <settings pass="generalize">
+    <component name="Microsoft-Windows-PnpSysprep" processorArchitecture="@ARCH@" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <PersistAllDeviceInstalls>true</PersistAllDeviceInstalls>
+      <DoNotCleanUpNonPresentDevices>true</DoNotCleanUpNonPresentDevices>
+    </component>
+    <component name="Microsoft-Windows-Security-SPP" processorArchitecture="@ARCH@" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <SkipRearm>1</SkipRearm>
+    </component>
+  </settings>
+
+  <settings pass="specialize">
+    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="@ARCH@" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <ComputerName>*</ComputerName>
+      <TimeZone>FLE Standard Time</TimeZone>
+      <RegisteredOrganization>win-test-lab</RegisteredOrganization>
+      <RegisteredOwner>WTL</RegisteredOwner>
+    </component>
+    @SERVER_SPECIALIZE@
+  </settings>
+
+  <settings pass="oobeSystem">
+    <component name="Microsoft-Windows-International-Core" processorArchitecture="@ARCH@" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <InputLocale>en-US</InputLocale>
+      <SystemLocale>en-US</SystemLocale>
+      <UILanguage>en-US</UILanguage>
+      <UserLocale>en-US</UserLocale>
+    </component>
+
+    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="@ARCH@" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <UserAccounts>
+        <AdministratorPassword>
+          <Value>@PASSWORD@</Value>
+          <PlainText>true</PlainText>
+        </AdministratorPassword>
+      </UserAccounts>
+      <AutoLogon>
+        <Enabled>true</Enabled>
+        <LogonCount>999</LogonCount>
+        <Username>Administrator</Username>
+        <Password>
+          <Value>@PASSWORD@</Value>
+          <PlainText>true</PlainText>
+        </Password>
+      </AutoLogon>
+      <OOBE>
+        <HideEULAPage>true</HideEULAPage>
+        <HideLocalAccountScreen>true</HideLocalAccountScreen>
+        <HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>
+        <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
+        <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>
+        @SERVER_OOBE@
+        <ProtectYourPC>3</ProtectYourPC>
+      </OOBE>
+      <FirstLogonCommands>
+        <SynchronousCommand wcm:action="add">
+          <Order>1</Order>
+          <Description>win-test-lab: the automatic logon stays (no countdown)</Description>
+          <RequiresUserInput>false</RequiresUserInput>
+          <CommandLine>reg delete "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon" /v AutoLogonCount /f</CommandLine>
+        </SynchronousCommand>
+      </FirstLogonCommands>
+    </component>
+  </settings>
+
+</unattend>

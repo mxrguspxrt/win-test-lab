@@ -5,6 +5,12 @@
 //! answer file, writes the WTL_BUILD disc (answer file + guest/*.ps1 + build.json), boots QEMU
 //! with the installer, waits for `BUILD_DONE` from guest/setup.ps1 and the guest's power-off,
 //! and renames `<name>.qcow2.partial` to `<name>.qcow2`.
+//!
+//! An ISO install ends generalized: setup.ps1 runs `sysprep /generalize /oobe` with the
+//! rendered guest/reseal.xml.tmpl before BUILD_DONE, so each machine booted from the image runs
+//! specialize + OOBE once and gets its own machine SID. One image per OS then serves a domain
+//! controller and its members (a member whose SID is the domain's cannot join). A VHD import
+//! (2003, 2008 R2) is not generalized: its labs keep one image per role.
 
 use crate::assets;
 use crate::home::Home;
@@ -288,6 +294,31 @@ pub fn render_template(tmpl: &str, subs: &[(&str, String)]) -> Result<String> {
     Ok(t.replace('\n', "\r\n"))
 }
 
+/// guest/reseal.xml.tmpl for OS: the answer file of the generalized image's first boot on
+/// every machine (specialize + OOBE). Server-only elements for a Server OS.
+fn render_reseal(home: &Home, os: &OsInfo, arch: Arch, password: &str) -> Result<String> {
+    let text = String::from_utf8(assets::guest_file(home, "reseal.xml.tmpl")?).context("reseal.xml.tmpl is not UTF-8")?;
+    let server = os.kind != "client";
+    let specialize = if server {
+        format!(
+            "<component name=\"Microsoft-Windows-ServerManager-SvrMgrNc\" processorArchitecture=\"{}\" publicKeyToken=\"31bf3856ad364e35\" language=\"neutral\" versionScope=\"nonSxS\">\n      <DoNotOpenServerManagerAtLogon>true</DoNotOpenServerManagerAtLogon>\n    </component>",
+            arch.unattend()
+        )
+    } else {
+        String::new()
+    };
+    let oobe = if server { "<NetworkLocation>Work</NetworkLocation>".to_string() } else { String::new() };
+    render_template(
+        &text,
+        &[
+            ("PASSWORD", xml_escape(password)),
+            ("ARCH", arch.unattend().to_string()),
+            ("SERVER_SPECIALIZE", specialize),
+            ("SERVER_OOBE", oobe),
+        ],
+    )
+}
+
 /// The guest's pinned image index for OS on ISO: the edition, else the table's fallback.
 fn image_index(iso: &Path, os: &OsInfo) -> Result<u32> {
     let imgs = match winiso::Media::open(iso)?.images() {
@@ -342,6 +373,9 @@ fn make_build_disc(home: &Home, run_dir: &Path, b: &Build, idx: u32, password: &
             ],
         )?;
         write_file(&stage.join("autounattend.xml"), xml)?;
+        // the answer file sysprep seals the finished image with (setup.ps1 generalizes when
+        // WTL\reseal.xml is there): every machine booted from it gets its own SID
+        write_file(&stage.join("WTL").join("reseal.xml"), render_reseal(home, os, arch, password)?)?;
     }
     // stage this OS's guest scripts: its own guest/<key>/ folder (self-contained, any language -
     // PowerShell for 2008 R2, VBScript + batch for 2003) or the shared top-level *.ps1
@@ -793,6 +827,9 @@ pub fn build(env: &Env, b: &Build, qmp_tcp: bool) -> Result<()> {
         "os": os.key, "arch": arch.as_str(), "iso": image_source, "built_at": chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%z").to_string(),
         "updates": b.updates, "image_index": idx, "disk_gb": disk_gb, "computer_name": b.computer,
         "install_minutes": t0.elapsed().as_secs_f64() / 60.0,
+        // sysprep-generalized: every machine booted from it gets its own SID (one image serves
+        // a DC and its members); a VHD import is not
+        "generalized": !os.is_vhd(),
     });
     write_file(&env.images_dir.join(format!("{}.json", b.image)), serde_json::to_string_pretty(&meta)?)?;
     let _ = std::fs::remove_dir_all(run_dir.join("stage"));
@@ -832,15 +869,20 @@ mod tests {
     /// The real answer files: every placeholder is filled for both CPUs.
     #[test]
     fn real_templates_render() {
-        for (f, arch) in
-            [("autounattend.xml.tmpl", "amd64"), ("autounattend-uefi.xml.tmpl", "amd64"), ("autounattend-uefi.xml.tmpl", "arm64")]
-        {
+        for (f, arch) in [
+            ("autounattend.xml.tmpl", "amd64"),
+            ("autounattend-uefi.xml.tmpl", "amd64"),
+            ("autounattend-uefi.xml.tmpl", "arm64"),
+            ("reseal.xml.tmpl", "amd64"),
+            ("reseal.xml.tmpl", "arm64"),
+        ] {
             let t = String::from_utf8(assets::GUEST.iter().find(|(n, _)| *n == f).unwrap().1.to_vec()).unwrap();
-            let subs: Vec<(&str, String)> = ["IMAGE_INDEX", "PASSWORD", "COMPUTERNAME", "OS", "PRODUCTKEY"]
-                .iter()
-                .map(|k| (*k, "v".to_string()))
-                .chain([("ARCH", arch.to_string())])
-                .collect();
+            let subs: Vec<(&str, String)> =
+                ["IMAGE_INDEX", "PASSWORD", "COMPUTERNAME", "OS", "PRODUCTKEY", "SERVER_SPECIALIZE", "SERVER_OOBE"]
+                    .iter()
+                    .map(|k| (*k, "v".to_string()))
+                    .chain([("ARCH", arch.to_string())])
+                    .collect();
             let r = render_template(&t, &subs).unwrap_or_else(|e| panic!("{}: {}", f, e));
             assert!(r.contains(&format!("processorArchitecture=\"{}\"", arch)) || f == "autounattend.xml.tmpl", "{}", f);
         }

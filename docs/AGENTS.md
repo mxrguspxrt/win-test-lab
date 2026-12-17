@@ -110,8 +110,11 @@ images), `labs/state/<lab>/` (0 state, overlays, serial logs, `runs/<id>/`), `is
   except what the 0-state build bakes in (rename, promotion, users, join, autologon, the
   `WTL-Svc` task): for those, `wtl rebuild <lab>` and run again.
 - `guest/labsvc.ps1`: copied into the 0 state, so `wtl rebuild <lab>`.
-- `guest/setup.ps1`, `guest/autounattend*.xml.tmpl`: these make the base images; delete
-  `images/<os>-*.qcow2` and the lab's 0 state.
+- `guest/setup.ps1`, `guest/autounattend*.xml.tmpl`, `guest/reseal.xml.tmpl`: these make the
+  base images; delete `images/<os>.qcow2` (and any older `images/<os>-*.qcow2`) and the lab's
+  0 state.
+- Base images are sysprep-generalized (one per OS, every role): a member made from an image
+  that was not would share the DC's SID, which is the domain's, and could not join.
 - `src/*`: `cargo build --release` (then `target/release/wtl`). A `wtl` built in a checkout
   uses that checkout's guest scripts; an installed one uses the copies built into it.
 - The serial protocol, the control disc's `lab.json` and the `WTL_*` variables are the

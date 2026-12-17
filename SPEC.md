@@ -87,7 +87,7 @@ which Windows Setup installs on its own, and refuses to start an arm64 build wit
 | `WTL_HOME` (`--home`) | see below | the home: where the data lives (`WTL_ROOT` is an old name for it) |
 | `WTL_CONFIG` | `config.json` in the per-user config folder | the user config file |
 | `WTL_ISO_DIR` | `<home>/iso-files` | installer ISOs |
-| `WTL_IMAGES_DIR` | `<home>/images` | base images `<os>-dc.qcow2`, `<os>-client.qcow2` |
+| `WTL_IMAGES_DIR` | `<home>/images` | base images `<os>.qcow2` (`<os>-dc` / `<os>-client` for a VHD import) |
 | `WTL_STATE_DIR` | `<home>/labs/state` | each lab's 0 state, run disks, logs and results |
 | `WTL_RUNS_DIR` | `<home>/runs` | base-image build scratch (`build-<image>/`) |
 | `WTL_DRIVERS_DIR` | `<home>/drivers` | virtio-win drivers for arm64 machines |
@@ -119,13 +119,19 @@ its environment.
 
 ## Base images
 
-One unattended Windows install per OS and role: `images/<os>-dc.qcow2` for domain
-controllers and `images/<os>-client.qcow2` for every other machine (members, member servers,
-workgroup machines). A clone of a DC cannot join its own domain, so the two are separate
-installs; machines of the same OS and role share one image, in any lab. Any Server OS key
-works as a DC and any OS key as the rest (a 2012 DC + 2019 member = `2012-dc` + `2019-client`).
-`wtl run` runs itself as `wtl build-image <os> --name <os>-dc|<os>-client --computer-name
-DC<os>|CL<os> --no-updates` for every missing image of a lab, in parallel, logging to
+One unattended Windows install per OS: `images/<os>.qcow2`, shared by every machine of that OS
+in any lab, domain controllers, members and workgroup machines alike. The build ends with
+`sysprep /generalize /oobe` (`guest/setup.ps1`, with the rendered `guest/reseal.xml.tmpl`), so
+each machine runs specialize + OOBE once, in its 0-state build, and gets its own machine SID and
+a random computer name that the lab then renames. Without that, a member made from the DC's
+image would have the domain's SID and could not join. The reseal answer file keeps the installed
+drivers (`PersistAllDeviceInstalls`), skips the licensing rearm (`SkipRearm`) and logs on as
+the Administrator with the build password; HKLM Run `WTL-Agent` starts the agent there.
+A VHD import (2003, 2008 R2) is not generalized and keeps an image per role,
+`images/<os>-dc.qcow2` / `images/<os>-client.qcow2`; so does an image an older wtl built, which
+is still used for its role while there is no `images/<os>.qcow2`.
+`wtl run` runs itself as `wtl build-image <os> --name <os> --computer-name WTL-<os>
+--no-updates` for every missing image of a lab, in parallel, logging to
 `labs/state/<lab>/build-<image>.log`.
 
 The ISO: the home's `images-list.conf` entry for the OS key (`2019 = my-server-2019.iso`, a
@@ -141,8 +147,13 @@ UEFI variable store as `<image>.vars.fd` (the Windows Boot Manager entry lives t
 machine made from the image starts from a copy) and writes `<image>.json`
 (`install_minutes` included). In the guest,
 `setup.ps1` runs at first logon: autologon, firewall off, power settings, optional Windows
-Update rounds, then installs the agent autostart (HKLM Run `WTL-Agent` -> `C:\WTL\agent.ps1`)
-**after** sending `BUILD_DONE` (an agent started earlier would hold COM1), and shuts down.
+Update rounds, the component cleanup, a restart if one is still pending, then (with
+`WTL\reseal.xml` on the build disc: every ISO install) `sysprep /generalize /oobe /quit` with it,
+retried after removing any app package a user has but that is not provisioned (Windows 10/11;
+`BUILD_FAIL` with the end of `setuperr.log` if the image is not left generalized), then
+`BUILD_DONE generalized=true|false`, then the agent autostart (HKLM Run `WTL-Agent` ->
+`C:\WTL\agent.ps1`) **after** `BUILD_DONE` (an agent started earlier would hold COM1), and shuts
+down. `<image>.json` records `"generalized"`.
 
 ## Lab modes and names
 

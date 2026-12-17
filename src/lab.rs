@@ -476,8 +476,7 @@ fn doctor() -> Result<i32> {
         // a VHD-import OS (2003/2008 R2) is served by a .vhd, every other OS by an install ISO
         let src =
             if os.is_vhd() { crate::build::find_vhd(&home, &env.iso_dir, &os) } else { crate::build::find_iso(&home, &env.iso_dir, &os) };
-        let image = env.images_dir.join(format!("{}-client.qcow2", os.key)).is_file()
-            || env.images_dir.join(format!("{}-dc.qcow2", os.key)).is_file();
+        let image = ["", "-client", "-dc"].iter().any(|r| env.images_dir.join(format!("{}{}.qcow2", os.key, r)).is_file());
         let speed = if env.accel_for(arch) == Accel::Tcg { "emulated" } else { "native" };
         let ok_ = src.is_some() && runnable.contains(&arch);
         if ok_ {
@@ -632,7 +631,7 @@ pub(crate) struct BaseBuild {
     pub os: String,
     /// image name: images/<image>.qcow2
     pub image: String,
-    /// the Windows computer name baked into the image (the lab renames each machine later)
+    /// the Windows computer name of the build (the lab renames each machine later)
     pub computer: String,
 }
 

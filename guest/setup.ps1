@@ -5,6 +5,9 @@
 # First run: started by the autounattend FirstLogonCommand from <CD>:\WTL\setup.ps1.
 # Later runs: started at logon by HKLM Run "WTL-Build" -> C:\WTL\setup.ps1 (resume after reboot).
 #
+# Last: with WTL\reseal.xml on the build disc (every ISO install), `sysprep /generalize /oobe`, so
+# each machine made from the image gets its own SID on its first boot (see Invoke-Generalize).
+#
 # State lives in C:\WTL\state.json, log in C:\WTL\build.log, events go to COM1 (SPEC serial protocol):
 #   WTL <EVENT> [key=value ...] [| free text]
 
@@ -557,29 +560,131 @@ function Invoke-WuLoop($State) {
     }
 }
 
+# ---------------------------------------------------------------- generalize
+
+# The image ends generalized when the build disc brought WTL\reseal.xml (the host renders it for
+# every ISO install): `sysprep /generalize /oobe` with it, so every machine booted from the image
+# runs specialize + OOBE once and gets its own machine SID. One image per OS then serves a domain
+# controller and its members: a member whose SID equals the domain's (the DC's) cannot join.
+$ResealFile = Join-Path $WtlDir 'reseal.xml'
+$SysprepExe = "$env:SystemRoot\System32\Sysprep\sysprep.exe"
+$SysprepLog = "$env:SystemRoot\System32\Sysprep\Panther"
+
+function Get-ImageState {
+    try { return [string](Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Setup\State' -Name 'ImageState' -ErrorAction Stop).ImageState } catch { return '' }
+}
+
+# Windows 10/11: sysprep refuses an app package that one user has but that is not provisioned for
+# all (a Store update in the build); setupact.log names it. Remove those for every user.
+function Remove-UserOnlyAppx {
+    $log = Join-Path $SysprepLog 'setupact.log'
+    if (-not (Test-Path $log)) { return 0 }
+    $names = @()
+    foreach ($line in [System.IO.File]::ReadAllLines($log)) {
+        if ($line -match 'SYSPRP Package (\S+) was installed for a user, but not provisioned for all users') { $names += $Matches[1] }
+    }
+    $n = 0
+    foreach ($p in ($names | Select-Object -Unique)) {
+        Write-Log "sysprep: removing the app package $p (installed for a user, not provisioned)"
+        try { Remove-AppxPackage -Package $p -AllUsers -ErrorAction Stop; $n++ } catch {
+            try { Remove-AppxPackage -Package $p -ErrorAction Stop; $n++ } catch { Write-Log "removing $p failed: $($_.Exception.Message)" }
+        }
+    }
+    return $n
+}
+
+# sysprep checks the system drive is not encrypted (Windows 11 may turn on device encryption).
+function Disable-SystemBitLocker {
+    if (-not (Get-Command Get-BitLockerVolume -ErrorAction SilentlyContinue)) { return }
+    $v = $null
+    try { $v = Get-BitLockerVolume -MountPoint $env:SystemDrive -ErrorAction Stop } catch { return }
+    if ($v -eq $null -or [string]$v.VolumeStatus -eq 'FullyDecrypted') { return }
+    Write-Log "BitLocker is on for $env:SystemDrive ($($v.VolumeStatus)): decrypting before sysprep"
+    try { Disable-BitLocker -MountPoint $env:SystemDrive -ErrorAction Stop | Out-Null } catch { Write-Log "Disable-BitLocker failed: $($_.Exception.Message)"; return }
+    $until = (Get-Date).AddMinutes(60)
+    Set-Phase 'BitLocker decryption'
+    Start-Heartbeat
+    try {
+        while ((Get-Date) -lt $until) {
+            try { if ([string](Get-BitLockerVolume -MountPoint $env:SystemDrive).VolumeStatus -eq 'FullyDecrypted') { break } } catch { break }
+            Start-Sleep -Seconds 15
+        }
+    } finally { Stop-Heartbeat }
+}
+
+# sysprep /generalize /oobe /quit with reseal.xml; throws (with the end of setuperr.log) when the
+# image is not left generalized.
+function Invoke-Generalize {
+    Disable-SystemBitLocker
+    # the reseal answer file's automatic logon writes these again, for the new computer name
+    $winlogon = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+    foreach ($v in @('DefaultDomainName', 'DefaultPassword', 'AutoLogonCount')) { Remove-RegValue $winlogon $v }
+    for ($try = 1; $try -le 3; $try++) {
+        Set-Phase "sysprep generalize (attempt $try)"
+        Write-Log "sysprep /generalize /oobe (attempt $try): every machine made from this image gets its own SID"
+        Get-Process -Name sysprep -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        $p = Start-Process -FilePath $SysprepExe -ArgumentList @('/generalize', '/oobe', '/quit', '/quiet', "/unattend:$ResealFile") -Wait -PassThru
+        $state = Get-ImageState
+        if ($state -eq 'IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE') {
+            Write-Log "sysprep done (exit $($p.ExitCode), $state)"
+            return
+        }
+        Write-Log "sysprep attempt $try did not generalize (exit $($p.ExitCode), image state '$state')"
+        if ((Remove-UserOnlyAppx) -eq 0) { break }
+    }
+    $tail = ''
+    try { $tail = ((Get-Content -Path (Join-Path $SysprepLog 'setuperr.log') -ErrorAction Stop | Select-Object -Last 5) -join ' / ') } catch { }
+    throw "sysprep /generalize failed (image state '$(Get-ImageState)'): $tail (logs: $SysprepLog)"
+}
+
 # ---------------------------------------------------------------- finish
 
 function Complete-Build($State) {
-    Remove-RegValue $RunKey 'WTL-Build'
-
-    Start-Heartbeat
-    try {
-        Set-Phase 'DISM StartComponentCleanup'
-        Write-Log 'cleanup: Dism /Online /Cleanup-Image /StartComponentCleanup (best effort)'
-        Invoke-Step 'dism' { Invoke-Native 'dism.exe' @('/Online', '/Cleanup-Image', '/StartComponentCleanup', '/Quiet', '/NoRestart') }
-        Write-Log 'cleanup: DISM finished'
-    } finally {
-        Stop-Heartbeat
-    }
-    Invoke-Step 'clear temp' {
-        try { Stop-Service -Name wuauserv -Force -ErrorAction SilentlyContinue } catch { }
-        foreach ($d in @($env:TEMP, "$env:SystemRoot\Temp", "$env:SystemRoot\SoftwareDistribution\Download")) {
-            if ($d -and (Test-Path $d)) {
-                Get-ChildItem -Path $d -Force -ErrorAction SilentlyContinue | ForEach-Object {
-                    Remove-Item -Path $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    if (-not $State.cleaned) {
+        Start-Heartbeat
+        try {
+            Set-Phase 'DISM StartComponentCleanup'
+            Write-Log 'cleanup: Dism /Online /Cleanup-Image /StartComponentCleanup (best effort)'
+            Invoke-Step 'dism' { Invoke-Native 'dism.exe' @('/Online', '/Cleanup-Image', '/StartComponentCleanup', '/Quiet', '/NoRestart') }
+            Write-Log 'cleanup: DISM finished'
+        } finally {
+            Stop-Heartbeat
+        }
+        Invoke-Step 'clear temp' {
+            try { Stop-Service -Name wuauserv -Force -ErrorAction SilentlyContinue } catch { }
+            foreach ($d in @($env:TEMP, "$env:SystemRoot\Temp", "$env:SystemRoot\SoftwareDistribution\Download")) {
+                if ($d -and (Test-Path $d)) {
+                    Get-ChildItem -Path $d -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                        Remove-Item -Path $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                    }
                 }
             }
         }
+        $State.cleaned = $true
+        Save-State $State
+    }
+
+    $generalize = Test-Path $ResealFile
+    # sysprep refuses a system with a restart pending (updates, the cleanup): restart first; the
+    # Run key WTL-Build is still there and resumes here
+    if ($generalize -and (Test-RebootPending)) {
+        $n = 0
+        if ($State.finishRestarts) { $n = [int]$State.finishRestarts }
+        if ($n -lt 2) {
+            $State.finishRestarts = $n + 1
+            Save-State $State
+            Write-Log 'a restart is pending: restarting before sysprep (Run key WTL-Build resumes)'
+            Start-Sleep -Seconds 2
+            try { Restart-Computer -Force -ErrorAction Stop } catch { Invoke-Native 'shutdown.exe' @('/r', '/t', '5', '/f') }
+            Start-Sleep -Seconds 600
+            exit 0
+        }
+        Write-Log 'a restart is still pending after two restarts; trying sysprep anyway'
+    }
+    Remove-RegValue $RunKey 'WTL-Build'
+    if ($generalize) {
+        Invoke-Generalize
+        Remove-Item $ResealFile -Force -ErrorAction SilentlyContinue
     }
     Remove-Item $PhaseFile -Force -ErrorAction SilentlyContinue
 
@@ -590,7 +695,10 @@ function Complete-Build($State) {
     # The agent autostart goes in LAST, after BUILD_DONE: Explorer may still be working through
     # this logon's Run keys, and an agent started now would hold COM1 open, so the BUILD_DONE
     # line (written by open-write-close) would be lost and the host would see only a shutdown.
-    Send-WtlEvent -EventName 'BUILD_DONE'
+    # A generalized image starts it at the first logon after OOBE, on every machine.
+    $f = @{ generalized = 'false' }
+    if ($generalize) { $f.generalized = 'true' }
+    Send-WtlEvent -EventName 'BUILD_DONE' -Fields $f
     Set-RegValue $RunKey 'WTL-Agent' "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File $WtlDir\agent.ps1" 'String'
     try { [System.IO.File]::AppendAllText($LogFile, (Get-Date).ToString('yyyy-MM-dd HH:mm:ss') + " agent autostart installed (HKLM Run WTL-Agent)`r`n") } catch { }
     Start-Sleep -Seconds 2

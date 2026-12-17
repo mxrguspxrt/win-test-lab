@@ -70,7 +70,8 @@ pub struct Home {
     pub checkout: bool,
     /// the Windows installer ISOs
     pub iso_dir: PathBuf,
-    /// the installed base images (`<os>-dc.qcow2`, `<os>-client.qcow2`)
+    /// the installed base images (`<os>.qcow2`; `<os>-dc.qcow2` / `<os>-client.qcow2` for a
+    /// VHD import, or from an older wtl)
     pub images_dir: PathBuf,
     /// each lab's 0 state, run disks, logs and results (`<state_dir>/<lab>/`)
     pub state_dir: PathBuf,
