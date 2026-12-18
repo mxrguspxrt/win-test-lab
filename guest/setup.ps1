@@ -10,6 +10,10 @@
 #
 # State lives in C:\WTL\state.json, log in C:\WTL\build.log, events go to COM1 (SPEC serial protocol):
 #   WTL <EVENT> [key=value ...] [| free text]
+#
+# -Finish: sysprep and what follows it, run by the one-time SYSTEM task WTL-Finish (see Start-FinishTask).
+
+param([switch]$Finish)
 
 $ErrorActionPreference = 'Stop'
 
@@ -623,7 +627,14 @@ function Invoke-Generalize {
         Set-Phase "sysprep generalize (attempt $try)"
         Write-Log "sysprep /generalize /oobe (attempt $try): every machine made from this image gets its own SID"
         Get-Process -Name sysprep -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-        $p = Start-Process -FilePath $SysprepExe -ArgumentList @('/generalize', '/oobe', '/quit', '/quiet', "/unattend:$ResealFile") -Wait -PassThru
+        # wait for sysprep.exe alone, and an hour at most: Start-Process -Wait also waits for every
+        # process it started
+        $p = Start-Process -FilePath $SysprepExe -ArgumentList @('/generalize', '/oobe', '/quit', '/quiet', "/unattend:$ResealFile") -PassThru
+        $null = $p.Handle
+        if (-not $p.WaitForExit(3600 * 1000)) {
+            Write-Log "sysprep attempt $try still running after 60 min: stopping it"
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+        }
         $state = Get-ImageState
         if ($state -eq 'IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE') {
             Write-Log "sysprep done (exit $($p.ExitCode), $state)"
@@ -682,6 +693,36 @@ function Complete-Build($State) {
         Write-Log 'a restart is still pending after two restarts; trying sysprep anyway'
     }
     Remove-RegValue $RunKey 'WTL-Build'
+    if ($generalize -and (Start-FinishTask)) {
+        while ($true) { Start-Sleep -Seconds 3600 }
+    }
+    Complete-Finish $State $generalize
+}
+
+# Windows 11 (26300) ends the logon session the moment sysprep has generalized, and with it this
+# script, started by that logon: the build then never says BUILD_DONE. Sysprep and the finish run
+# instead in session 0, as a one-time SYSTEM task, which no logon session ending touches.
+function Start-FinishTask {
+    $cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File $WtlDir\setup.ps1 -Finish"
+    Write-Log 'sysprep runs as SYSTEM (task WTL-Finish): on Windows 11 it ends the logon session this script runs in'
+    $null = Invoke-Native 'schtasks.exe' @('/Create', '/TN', 'WTL-Finish', '/TR', $cmd, '/SC', 'ONCE', '/ST', '00:00',
+        '/RU', 'SYSTEM', '/RL', 'HIGHEST', '/F')
+    if ($LASTEXITCODE -ne 0) { Write-Log 'task WTL-Finish not created: sysprep runs here'; return $false }
+    $null = Invoke-Native 'schtasks.exe' @('/Run', '/TN', 'WTL-Finish')
+    if ($LASTEXITCODE -ne 0) { Write-Log 'task WTL-Finish did not start: sysprep runs here'; return $false }
+    return $true
+}
+
+function Invoke-Finish {
+    # deleting the task leaves this run of it going, and the image without it
+    Invoke-Native 'schtasks.exe' @('/Delete', '/TN', 'WTL-Finish', '/F')
+    $state = Get-State
+    if ($state.done) { Write-Log 'build already finished (state.json done=true), nothing to do'; return }
+    Complete-Finish $state (Test-Path $ResealFile)
+}
+
+function Complete-Finish($State, [bool]$Generalize) {
+    $generalize = [bool]$Generalize
     if ($generalize) {
         Invoke-Generalize
         Remove-Item $ResealFile -Force -ErrorAction SilentlyContinue
@@ -742,7 +783,7 @@ function Invoke-Main {
 }
 
 try {
-    Invoke-Main
+    if ($Finish) { Invoke-Finish } else { Invoke-Main }
 } catch {
     $msg = $_.Exception.Message
     try { $msg = "$msg (line $($_.InvocationInfo.ScriptLineNumber))" } catch { }

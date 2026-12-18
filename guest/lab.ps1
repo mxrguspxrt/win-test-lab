@@ -585,6 +585,21 @@ function Wait-LabDc($Cfg) {
     }
 }
 
+# A member booted together with its DC may have asked for its secure channel before the DC
+# answered; Windows Server 2019 then keeps ERROR_NO_LOGON_SERVERS until Netlogon retries, minutes
+# later, and anything that asks the domain meanwhile is told "the trust relationship failed".
+# The SYSTEM worker verifies it and resets it (the logged-on user may not); a worker from an older
+# 0 state does not know the request, and the member goes on as before.
+function Wait-LabSecureChannel($Cfg) {
+    $domain = [string]$Cfg.domain
+    try { $res = Invoke-SvcRequest @{ action = 'secure-channel'; domain = $domain } 180 } catch {
+        Send-LabPhase "the secure channel to $domain was not checked: $($_.Exception.Message)"
+        return
+    }
+    if (-not $res.ok) { Send-LabPhase "the secure channel to ${domain}: $($res.error)"; return }
+    if ([int]$res.resets -gt 0) { Send-LabPhase "the secure channel to $domain came up after $($res.resets) reset(s)" }
+}
+
 # Register the SYSTEM worker (labsvc.ps1) to run at every boot. Done while we are still
 # Administrator (the join phase); the limited LAB\student later talks to it via C:\WTL\svc.
 # labsvc.ps1 and agent.ps1 ship on the lab CD next to lab.ps1: copy them to the fixed baked
@@ -718,6 +733,7 @@ function Invoke-LabClient($Cfg, [string]$LabDir) {
     # boots from the 0 state start DC and client together: the program should find the domain up
     Wait-LabDc $Cfg
     if (-not $cs.PartOfDomain) { throw 'this computer is not in a domain' }
+    Wait-LabSecureChannel $Cfg
     $dc = ''
     try { $dc = [System.DirectoryServices.ActiveDirectory.Domain]::GetCurrentDomain().FindDomainController().Name } catch {
         Send-LabPhase "DC lookup failed: $($_.Exception.Message)"

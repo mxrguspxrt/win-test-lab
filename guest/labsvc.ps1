@@ -294,6 +294,22 @@ function Invoke-SvcRunAs([string]$File, [string]$ArgLine, [string]$Cwd, [string]
     return @{ ok = $true; exit = [int]$r[1]; secs = $secs }
 }
 
+# The domain's secure channel verified, and reset while it is not up, for up to 2 min. A member
+# booted together with its DC may have asked for it before the DC answered (Server 2019 then keeps
+# ERROR_NO_LOGON_SERVERS until Netlogon retries, minutes later); only an administrator may reset it.
+# (nltest ends 0 whatever the channel's status, so Test-ComputerSecureChannel asks.)
+function Invoke-SvcSecureChannel([string]$Domain) {
+    $ErrorActionPreference = 'Continue'
+    for ($n = 1; $n -le 20; $n++) {
+        $up = $false
+        try { $up = [bool](Test-ComputerSecureChannel -ErrorAction Stop) } catch { }
+        if ($up) { return @{ ok = $true; resets = $n - 1 } }
+        $null = & nltest.exe "/sc_reset:$Domain" 2>&1
+        Start-Sleep -Seconds 6
+    }
+    return @{ ok = $false; error = "the secure channel to $Domain did not come up within 2 min" }
+}
+
 function Invoke-Request($ReqPath) {
     $res = $null
     try {
@@ -301,6 +317,7 @@ function Invoke-Request($ReqPath) {
         switch ([string]$req.action) {
             'mount' { $t = Set-MountLetter ([string]$req.letter); $res = @{ ok = $true; letter = $t } }
             'run'   { $res = Invoke-SvcRun $req }
+            'secure-channel' { $res = Invoke-SvcSecureChannel ([string]$req.domain) }
             default { $res = @{ ok = $false; error = "unknown action '$($req.action)'" } }
         }
     } catch {
