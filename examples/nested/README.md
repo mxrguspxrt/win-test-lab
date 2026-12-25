@@ -5,8 +5,9 @@ builds a Windows 11 lab with the Windows Hypervisor Platform turned on and QEMU 
 installed, and boots a tiny VM inside it twice: on the hardware (`-accel whpx`) and on QEMU's
 software CPU (`-accel tcg`).
 
-    examples/nested/build.sh               # once: the tiny VM (needs nasm) and QEMU for Windows (197 MB)
-    wtl run examples/nested/nested.json    # the first time it also builds the lab (about 10 minutes)
+    examples/nested/build.sh                        # once: the tiny VM (needs nasm) and QEMU for Windows (197 MB)
+    wtl build --lab examples/nested/lab.json        # once: the lab (about 10 minutes)
+    wtl test  --config examples/nested/nested.json  # --reset discards the lab's unsaved changes first, to repeat it
 
 The host has to pass its CPU's virtualization on: `wtl` starts Windows with `-cpu host`, and on
 Linux KVM's `nested` option must be on (`cat /sys/module/kvm_amd/parameters/nested`, or
@@ -16,14 +17,14 @@ Linux KVM's `nested` option must be on (`cat /sys/module/kvm_amd/parameters/nest
 
 | file | what it is |
 |------|------------|
-| `lab.json` | the lab `win11-nested`: one Windows 11 machine, `WSWIN11`, logged on as `tester`. Its two setup items run once while the 0 state is built: `prepare.ps1`, then QEMU for Windows' silent installer. |
+| `lab.json` | the lab `win11-nested`: one Windows 11 machine, `WSWIN11`, logged on as `tester`. Its two setup items run once, in `wtl build`, and are part of its saved state: `prepare.ps1`, then QEMU for Windows' silent installer. |
 | `prepare.ps1` | turns on the Windows Hypervisor Platform (Windows starts on Hyper-V from the next boot) and tells Defender to skip QEMU, whose install takes over 10 minutes otherwise |
 | `build.sh` | makes `out/`: `vm/hello.img` (needs nasm) and `qemu-w64-setup.exe` (QEMU 11.1.0, SHA-512 checked) |
 | `hello.asm` | the tiny VM, one 512-byte boot sector: says on its serial port which hypervisor it runs on, times a count to 2^30 with the BIOS clock, and ends QEMU with exit code 33 |
 | `guest/run-vm.ps1` | the step: boots the tiny VM with one accelerator (`-Accel whpx` or `tcg`) and checks what it said |
 | `nested.json` | the run file: `guest/` as `X:`, `out/vm/` as `Y:`, the two steps as the logged-on user (a plain user: QEMU with whpx needs no administrator) |
 
-## What a run shows
+## What a test shows
 
 `ALL STEPS OK`, and in each step's output (`<results>/WSWIN11/step1out.txt`, `step2out.txt`):
 

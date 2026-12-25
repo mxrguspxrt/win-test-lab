@@ -27,6 +27,8 @@ pub mod lab;
 pub mod labdef;
 pub mod labrun;
 pub mod lanhub;
+pub mod layers;
+pub mod lock;
 pub mod logx;
 pub mod mkiso;
 pub mod oslist;

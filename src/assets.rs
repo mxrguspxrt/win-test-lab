@@ -194,6 +194,16 @@ pub fn lab_names(home: &Home) -> Vec<String> {
 /// The file of lab NAME: `<home>/labs/NAME.json`, else the built-in lab NAME, written into its
 /// state folder as `<state_dir>/NAME/NAME.json` (so it has a path, like any lab file). None if
 /// there is no such lab.
+/// Is NAME a lab file (the home's `labs/NAME.json` or a built-in)? Its description, without
+/// writing anything (unlike [`lab_file`]).
+pub fn lab_file_named(home: &Home, name: &str) -> Option<String> {
+    let own = home.labs_dir().join(format!("{}.json", name));
+    if own.is_file() {
+        return Some(own.display().to_string());
+    }
+    builtin_lab(name).map(|_| format!("a lab built into wtl, wtl build --lab {}", name))
+}
+
 pub fn lab_file(home: &Home, name: &str) -> Result<Option<PathBuf>> {
     let own = home.labs_dir().join(format!("{}.json", name));
     if own.is_file() {

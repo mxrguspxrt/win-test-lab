@@ -57,6 +57,9 @@ struct FileConfig {
     runs_dir: Option<String>,
     #[serde(default)]
     drivers_dir: Option<String>,
+    /// delete expired thin copies (7 days after the warning); default true
+    #[serde(default)]
+    auto_delete_expired: Option<bool>,
 }
 
 /// The resolved home and its folders.
@@ -85,6 +88,9 @@ pub struct Home {
     pub local_config: PathBuf,
     /// the user config file (it may not exist)
     pub user_config: Option<PathBuf>,
+    /// expired thin copies are deleted (`auto_delete_expired` in wtl.json / the user config,
+    /// `WTL_AUTO_DELETE=0|1`, the variable winning)
+    pub auto_delete_expired: bool,
 }
 
 /// `d` is a win-test-lab checkout (lib/oslist.conf + guest/lab.ps1).
@@ -179,9 +185,17 @@ impl Home {
             dirs.push(p);
             sources.push(from);
         }
+        let auto_delete_expired = match var("WTL_AUTO_DELETE").as_deref() {
+            Some("0") | Some("false") | Some("no") => false,
+            Some(_) => true,
+            None => {
+                local.as_ref().and_then(|c| c.auto_delete_expired).or(user.as_ref().and_then(|c| c.auto_delete_expired)).unwrap_or(true)
+            }
+        };
         let mut it = dirs.into_iter();
         let mut next = || it.next().expect("one per folder");
         Ok(Home {
+            auto_delete_expired,
             checkout: is_checkout(&dir),
             iso_dir: next(),
             images_dir: next(),
@@ -211,6 +225,7 @@ impl Home {
             sources: vec!["default".into(); FOLDERS.len()],
             local_config: dir.join("wtl.json"),
             user_config: None,
+            auto_delete_expired: true,
         }
     }
 

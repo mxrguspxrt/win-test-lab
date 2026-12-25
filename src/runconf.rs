@@ -160,7 +160,9 @@ fn resolve_vars(layers: &[Layer], env: impl Fn(&str) -> Option<String>) -> Resul
     for (name, (default, secret, file)) in decl {
         let value = match env(&name).or(default) {
             Some(v) => v,
-            None => bail!("{}: {} is not set (it has no default in vars; run e.g. {}=... wtl run ...)", file, name, name),
+            None => {
+                bail!("{}: {} is not set (it has no default in vars; set it, e.g. {}=... wtl test --config {})", file, name, name, file)
+            }
         };
         if value.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
             bail!("{}: {}: the value must be a single line (no line breaks or NUL)", file, name);

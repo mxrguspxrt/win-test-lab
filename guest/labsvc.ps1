@@ -10,7 +10,7 @@
 # user's password). It talks only to the filesystem, never the serial port (the logged-on
 # user's agent owns COM1 and does the reporting), via a request/response queue under C:\WTL\svc:
 #
-#   request  C:\WTL\svc\<id>.req.json   {"action":"mount","letter":"X"}
+#   request  C:\WTL\svc\<id>.req.json   {"action":"mount","letter":"X","reserved":"XYF"}   (reserved: the run's letters)
 #                                       {"action":"run","path":"X:\\a.bat","cwd":"X:\\","timeout":60,"out":"...","err":"...",
 #                                        "env":{"WTL_OS":"..."}}   (env: the run's vars, set for the program)
 #   result   C:\WTL\svc\<id>.res.json   {"ok":true,...} | {"ok":true,"exit":N,"secs":S} | {"ok":false,"error":".."}
@@ -25,14 +25,40 @@ function Write-SvcLog([string]$Text) {
     try { [System.IO.File]::AppendAllText($LogFile, ((Get-Date).ToString('yyyy-MM-dd HH:mm:ss') + " $Text`r`n")) } catch { }
 }
 
-function Set-MountLetter([string]$Letter) {
+# The last drive letter no volume or network drive uses (Z: down to D:), and none of
+# $Reserved (letters like 'XYF': the ones this run's mounts get); $null if none.
+function Get-FreeLetter([string]$Reserved = '') {
+    $used = @{}
+    foreach ($r in [char[]]($Reserved.ToUpper())) { $used["${r}:"] = $true }
+    foreach ($v in @(Get-WmiObject -Class Win32_Volume -ErrorAction SilentlyContinue)) { if ($v.DriveLetter) { $used[[string]$v.DriveLetter] = $true } }
+    foreach ($d in @(Get-WmiObject -Class Win32_LogicalDisk -ErrorAction SilentlyContinue)) { if ($d.DeviceID) { $used[[string]$d.DeviceID] = $true } }
+    foreach ($c in [char[]]'ZYXWVUTSRQPONMLKJIHGFED') {
+        if (-not $used.ContainsKey("${c}:")) { return "${c}:" }
+    }
+    return $null
+}
+
+# The disc labelled WTL<LETTER> gets LETTER:. A volume that has that letter already moves:
+# a wtl disc (label WTL...: the control disc WTL_LAB, the exec drive WTLEXEC, another mount)
+# to a free letter that is none of $Reserved, so it stays reachable; anything else gives the
+# letter up.
+function Set-MountLetter([string]$Letter, [string]$Reserved = '') {
     $label = 'WTL' + $Letter.ToUpper()
     $target = $Letter.ToUpper() + ':'
     $vol = Get-WmiObject -Class Win32_Volume -Filter "Label='$label'" -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $vol) { throw "no disc labelled $label" }
     if ($vol.DriveLetter -ne $target) {
         $clash = Get-WmiObject -Class Win32_Volume -Filter "DriveLetter='$target'" -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($clash) { $clash.DriveLetter = $null; [void]$clash.Put() }
+        if ($clash) {
+            if ([string]$clash.Label -match '^WTL') {
+                # a wtl disc (an earlier mount, the exec drive, the control disc) must keep a
+                # letter, or the lab script cannot find it any more
+                $free = Get-FreeLetter ($Reserved + $Letter)
+                if (-not $free) { throw "no free drive letter to move $($clash.Label) off ${target}" }
+                $clash.DriveLetter = $free
+            } else { $clash.DriveLetter = $null }
+            [void]$clash.Put()
+        }
         $vol.DriveLetter = $target
         [void]$vol.Put()
     }
@@ -315,7 +341,7 @@ function Invoke-Request($ReqPath) {
     try {
         $req = [System.IO.File]::ReadAllText($ReqPath) | ConvertFrom-Json
         switch ([string]$req.action) {
-            'mount' { $t = Set-MountLetter ([string]$req.letter); $res = @{ ok = $true; letter = $t } }
+            'mount' { $t = Set-MountLetter ([string]$req.letter) ([string]$req.reserved); $res = @{ ok = $true; letter = $t } }
             'run'   { $res = Invoke-SvcRun $req }
             'secure-channel' { $res = Invoke-SvcSecureChannel ([string]$req.domain) }
             default { $res = @{ ok = $false; error = "unknown action '$($req.action)'" } }

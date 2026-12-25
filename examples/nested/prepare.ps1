@@ -1,4 +1,5 @@
-# prepare.ps1 - the lab's first setup script (once, as SYSTEM, while its 0 state is built):
+# prepare.ps1 - the lab's first setup script (once, as SYSTEM, in wtl build; its result is part
+# of the lab's saved state):
 #  - turn on the Windows Hypervisor Platform, the API behind QEMU's whpx accelerator. Windows
 #    then starts on Hyper-V, which needs the CPU's virtualization (AMD-V / VT-x) inside this VM:
 #    on a Linux host, KVM passes it on when its "nested" option is on. It takes effect after a

@@ -140,7 +140,7 @@
           ]
         },
         "run": {
-          "description": "The program to run: `.exe .bat .cmd .ps1 .msi`, e.g. `X:/setup.bat`.",
+          "description": "The program to run: a path with a drive ending in `.exe .bat .cmd .ps1 .msi`, e.g. `X:/setup.bat`; or a name without a folder: a `cmd` built-in (`dir`, `echo`, ...), else a program on the guest's PATH (`ipconfig`, `whoami.exe`). A name needs Windows Server 2012 R2 or newer.",
           "type": "string"
         },
         "args": {

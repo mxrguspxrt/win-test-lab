@@ -3,21 +3,26 @@
 Two small JSON files describe everything:
 
 - a **lab** (a lab built into `wtl`, `labs/<name>.json` in the home, or a `lab.json` in your
-  own project): the
-  machines, the users, and either an AD domain or a workgroup. It is built once into a
-  **0 state** (Windows installed, machines named, the domain created and joined or the local
-  users made, everyone logged on) and then reused by every run.
-- a **run config**, any `<something>.json`: which lab to boot, which host folders to mount
-  as drives, and which programs to run on which machine as whom.
+  own project): the machines, the users, and either an AD domain or a workgroup. `wtl build`
+  builds it once into its **saved state** (Windows installed, machines named, the domain
+  created and joined or the local users made, everyone logged on), which every test then
+  starts from.
+- a **run config** (run file), any `<something>.json`: which lab to boot, which host folders
+  to mount as drives, and which programs to run on which machine as whom.
 
 Using it from another project: [USING.md](USING.md).
 
 ```
-wtl run examples/configs/school-smoke.json
+wtl build --lab school
+wtl test  --config examples/configs/school-smoke.json
 ```
 
-restores the lab to its 0 state, boots it, mounts the folders, runs the steps and reports
-each one. The same lab is used by any number of run configs; every run starts clean.
+`build` makes the lab's saved state (once; already built, it does nothing). `test` boots the
+lab from it, mounts the folders, runs the steps and reports each one. The lab then stays on,
+and everything since the saved state is its **unsaved changes** (booting Windows already makes
+some). `wtl test --config ... --reset` discards them and tests from the saved state again;
+`--throwaway` tests in a temporary copy and leaves the lab alone. The same lab is used by any
+number of run configs. More in [Commands](#commands).
 
 Both files are strict: an unknown field, a misspelt machine or user name, a step on a drive
 that is not mounted, two machines on one IP and the like are reported with the file name
@@ -26,7 +31,7 @@ that is not mounted, two machines on one IP and the like are reported with the f
 ## Editor support (JSON Schema)
 
 The schemas are in `schema/lab.schema.json` and `schema/run.schema.json` of the repository;
-`wtl schema DIR` writes them into any folder (e.g. your project's `wintest/`). Point a file at
+`wtl schema --dir DIR` writes them into any folder (e.g. your project's `wintest/`). Point a file at
 its schema with a `$schema` field and editors such as VS Code validate and autocomplete it:
 
 ```json
@@ -80,15 +85,17 @@ A workgroup lab with one machine, `labs/single-2019.json`:
 }
 ```
 
-**The lab's name** names its state folder (`labs/state/<name>/`) and its VMs. A lab in
-win-test-lab's `labs/` is called by its file name (`labs/school.json` is `school`). A lab file
-anywhere else gets its file name plus a hash of its full path (`/home/me/myapp/wintest/lab.json`
-becomes e.g. `lab-3f9a1c2b`), so two projects' `lab.json` never share a 0 state; set `"name"`
-to choose it yourself (then keep it unique). `wtl status <run or lab file>` shows it.
+**The lab's name** names its state folder (`labs/state/<name>/`) and its VMs, and is what
+`--lab` takes (`--lab` also takes the path of a lab file). A lab in win-test-lab's `labs/` is
+called by its file name (`labs/school.json` is `school`). A lab file anywhere else gets its
+file name plus a hash of its full path (`/home/me/myapp/wintest/lab.json` becomes e.g.
+`lab-3f9a1c2b`), so two projects' `lab.json` never share a saved state; set `"name"` to choose
+it yourself (then keep it unique). `wtl status --lab ./lab.json` (or `--config` a run file)
+shows it; `wtl list` lists every lab.
 
 | field | required | meaning |
 |-------|----------|---------|
-| `name` | no | The state folder / VM name (see above). `A-Z 0-9 . _ -`. |
+| `name` | no | The state folder / VM name (see above). `A-Z a-z 0-9 . _ -`. |
 | `domain` | AD mode | DNS name of the new AD forest, e.g. `lab.local`. Must be absent in workgroup mode. |
 | `netbios` | AD mode | NetBIOS domain name (1-15 of `A-Z 0-9 . _ -`); users log on as `LAB\student1`. Must be absent in workgroup mode. |
 | `admin_password` | no (default `WinTest!2026`) | Password of the `Administrator`: the domain Administrator (also the DSRM password) in AD mode, every machine's local Administrator in workgroup mode. Must meet Windows' complexity rules and must not contain the account name. |
@@ -105,7 +112,7 @@ A **machine**:
 | field | default | meaning |
 |-------|---------|---------|
 | `os` | (required) | OS key from `lib/oslist.conf`: `2012`, `2016`, `2019`, `2022`, `2025`, `win10`, `win11`, `win11-arm64` (aliases like `2012r2`, `ws2019` work too). `win11-arm64` is Windows 11 on Arm: native on an Apple Silicon Mac, emulated elsewhere; it needs the virtio-win drivers (docs/ISOS.md). A machine with the `ad-ds` role (the DC) must be a Windows Server. |
-| `roles` | `[]` | The server roles baked into this machine's 0 state: any of `ad-ds`, `ad-cs`, `dhcp`, `iis` (see **Roles** below). Servers only. Mutually exclusive with `role`. |
+| `roles` | `[]` | The server roles baked into this machine's saved state: any of `ad-ds`, `ad-cs`, `dhcp`, `iis` (see **Roles** below). Servers only. Mutually exclusive with `role`. |
 | `role` | `"member"` | The compact alias for `roles`: `"dc"` means `roles: ["ad-ds"]` (the domain controller; at most one, and it makes the lab an AD lab); `"member"` means no roles. Mutually exclusive with `roles`. |
 | `features` | `[]` | Windows feature names installed during the build with `Install-WindowsFeature`, e.g. `["Telnet-Client"]`. Servers only; an unknown name fails the build with the list of available features. |
 | `setup` | `[]` | Scripts run once during the build, after the join / roles / features (see **Setup scripts** below). |
@@ -114,21 +121,22 @@ A **machine**:
 | `mem` | 3072 (DC), 4096 (others) | RAM in MB. |
 | `cpus` | 2 | Virtual CPUs. |
 | `ip` | DC `.10`, the others `.20`, `.21`, ... in file order | Static IP on the lab LAN: a full `a.b.c.d`, or just the last octet (`"55"` = `<subnet>.55`). Needs `network`. |
-| `hostname` | the machine's key | Its Windows computer name, when it is not the key: 1-15 of `A-Z 0-9 -`, unique, not the domain's NetBIOS name. Set during the build; run files still name the machine by its key. (For copies with other names, `wtl up LAB --new --rename`.) |
+| `hostname` | the machine's key | Its Windows computer name, when it is not the key: 1-15 of `A-Z 0-9 -`, unique, not the domain's NetBIOS name. Set during the build; run files still name the machine by its key. (For a copy with other names, `wtl copy-thin --lab LAB --rename-machine KEY=NAME`.) |
 
 A machine's Windows install comes from a base image, `images/<os>.qcow2`, one per OS for every
-role: the image is generalized (sysprep), so each machine gets its own SID when its 0 state is
-built and a DC and its members can share it. Missing images are installed automatically by the
-first run. (The VHD-imported 2003 and 2008 R2, and images an older wtl built, use
-`images/<os>-dc.qcow2` / `images/<os>-client.qcow2`.)
+role: the image is generalized (sysprep), so each machine gets its own SID when its saved state
+is built and a DC and its members can share it. `wtl build` installs missing images first
+(`--updates` also installs Windows Update into them, which takes hours). (The VHD-imported
+2003 and 2008 R2, and images an older wtl built, use `images/<os>-dc.qcow2` /
+`images/<os>-client.qcow2`.)
 
 ### Roles
 
 A machine lists the server roles it runs in `roles` (or, for the common domain controller,
-the `role: "dc"` alias). Roles are installed and configured **during the 0-state build** and
-frozen into it, so a running lab starts with the CA, DHCP scope, IIS site and so on already up.
-Changing a machine's roles, features or setup scripts means rebuilding: `wtl rebuild <lab>`,
-then run again.
+the `role: "dc"` alias). Roles are installed and configured **during the build** and are part
+of the saved state, so a running lab starts with the CA, DHCP scope, IIS site and so on already
+up. Changing a machine's roles, features or setup scripts means rebuilding: `wtl rebuild --lab
+LAB` (with `--delete-copies` if it has thin copies), then test again.
 
 | role | what the build does | options |
 |------|---------------------|---------|
@@ -159,16 +167,16 @@ installed its roles and installed its features:
 | `as` | `"system"` | Who runs it: `"system"` (full rights) or a lab user (a domain user in AD mode). |
 
 A setup script that exits non-zero (or times out) fails the build with its output, like a
-failed step. Because setup scripts run while the 0 state is being built, their effects are
-baked in and every run starts with them already applied.
+failed step. Because setup scripts run while the saved state is being built, their effects are
+baked in and every test starts with them already applied.
 
 ### Build order
 
-The 0 state is built in stages so dependencies line up: the **DC** first (AD DS + forest +
+The saved state is built in stages so dependencies line up: the **DC** first (AD DS + forest +
 users, then its own roles such as `dhcp`); then the **other machines** join and, if they have
 any, run their `configure` stage (roles like `ad-cs`/`iis`, then features, then setup scripts)
 as the Administrator before switching to their logon user; finally each machine logs on as its
-final user and the 0 state is frozen. At **run** start, members in an AD wtl run
+final user and the saved state is written. At the start of a **test**, members in an AD lab run
 `gpupdate /force`, `certutil -pulse` and `certutil -user -pulse` before the steps. Enrollment
 still finishes in the background, so a step that needs a certificate should wait for it for a
 minute or two (as `examples/pki/*-cert.ps1` do).
@@ -192,7 +200,7 @@ The labs in `labs/`:
 | `pki` | AD | DC1 (2019, `ad-ds` + `dhcp`) + CA1 (2012 R2, `ad-cs` Enterprise Root CA with auto-enrollment + `iis`) + CL1 (2016, logs on as `student`). `examples/configs/pki-smoke.json` checks the certs, the web site and the DHCP scope. |
 
 Another lab: copy one, change the machine names (and for a LAN `network.subnet` and
-`network.lan_port`), and `wtl run` a config that names it.
+`network.lan_port`), `wtl build --lab` it and test a run file that names it.
 
 ## The run config
 
@@ -216,25 +224,45 @@ Another lab: copy one, change the machine names (and for a LAN `network.subnet` 
 |-------|---------|---------|
 | `extends` | none | A run file this one builds on, relative to this file: see [Variables and extends](#variables-and-extends). |
 | `vars` | `{}` | Variables for `${WTL_NAME}` in the file and for the steps' environment: see [Variables and extends](#variables-and-extends). |
-| `lab` | (required, here or in the file it extends) | The lab to boot: a name (`"school"` = `labs/school.json` in the home, else the lab `school` built into `wtl`; or an environment of a lab, `"school-k7q3"`, see [ENVIRONMENTS.md](ENVIRONMENTS.md)) or a path to a lab file, relative to this run file (`"./lab.json"`, `"../labs/ad.json"`). Anything with a `/` or `\`, or ending in `.json`, is a path. `wtl run CONFIG --lab NAME` overrides it; `wtl run CONFIG --new` runs in a new environment of it. |
+| `lab` | (required, here or in the file it extends) | The lab to boot: a name (`"school"` = `labs/school.json` in the home, else the lab `school` built into `wtl`; or a thin copy, `"golden"`, `"school-k7q3"`, see [ENVIRONMENTS.md](ENVIRONMENTS.md)) or a path to a lab file, relative to this run file (`"./lab.json"`, `"../labs/ad.json"`). Anything with a `/` or `\`, or ending in `.json`, is a path. `wtl test --config FILE --lab NAME` overrides it; `--throwaway` tests in a temporary thin copy of it. |
 | `name` | the file name without `.json` | A label for the run. |
-| `wait` | 60 | Seconds a step may run before it counts as "still running" (see `keep_running`). `wtl run --wait S` overrides it. |
-| `timeout_min` | 60 | Give up on the whole run after this many minutes. `wtl run --timeout-min M` overrides it. |
+| `wait` | 60 | Seconds a step may run before it counts as "still running" (see `keep_running`). `wtl test --wait 2m` overrides it (not a step's own `wait`). |
+| `timeout_min` | 60 | Give up on the whole test after this many minutes. `wtl test --timeout 90m` overrides it. |
 | `mount` | `{}` | Host folders as drives in the guests: `{ "X": "./app" }`. A relative path is relative to the run file. |
 | `steps` | (at least one) | The programs to run, top to bottom. |
 
 **Mounts.** Each folder becomes a read-only CD-ROM drive with exactly that letter, on every
-machine that has a step (all the run's drives, so a script on `Y:` can install `X:\app.msi`).
-Letters are `A`-`Z`, but `C:` (system) and `D:` (the lab's
-control disc) are reserved; at most 3 mounts. A mount is a **snapshot taken at launch**: the
-guest cannot write to it, and host edits after the start are seen by the next run. (This is
-how folders reach the guests without Samba or root on the host.)
+machine that has a step (all the run's drives, so a script on `Y:` can install `X:\app.msi`);
+a machine without steps gets none. `wtl start --config FILE` puts them on the same machines
+(those with steps), while `wtl start --mount` puts its folders on every machine. Letters are
+`A`-`Z`, but `C:` (system) and `D:` (the lab's control disc) are reserved. When Windows gave
+the letter to another volume already, that volume moves: one of `wtl`'s own discs (a label
+starting with `WTL`: another mount, `wtl exec`'s drive, the control disc) to a free letter that
+none of the run's mounts uses, so it stays reachable; any other volume loses its letter (Server
+2003 R2: every such volume loses it). Each machine has room for a number of folders, the same
+for a run file and for `wtl start --mount`:
+
+| machine | folders it can mount |
+|---|---|
+| x64, UEFI (`win11`) | 4 |
+| x64, BIOS (Windows Server 2012 R2 to 2025, `win10`) | 2 |
+| Server 2003 R2 and 2008 R2 (imported VHDs) | 2 |
+| arm64 (`win11-arm64`) | 4 |
+
+That is the machine's CD-ROM slots, less the control disc and `wtl exec`'s drive. More is an
+error before anything boots. (`wtl` 0.8.0 allowed 3 on every machine.)
+
+A mount is a **snapshot taken when the machine boots**: the guest cannot write to it, and host
+edits after that are not seen by a test's steps. `wtl exec` refreshes the mounted folders
+before its command, so it sees the host's current files. Mounts last until the lab is stopped
+and are not remembered: give them again on every `wtl start`. (This is how folders reach the
+guests without Samba or root on the host.)
 
 A **step**:
 
 | field | default | meaning |
 |-------|---------|---------|
-| `run` | (required) | The program: `X:/setup.bat`, `X:\app\run.exe`, `C:\Windows\System32\whoami.exe`. It must be on a mounted drive or `C:`, and end in `.exe`, `.bat`, `.cmd`, `.ps1` or `.msi` (`.msi` is installed with `msiexec /i ... /qn /norestart`). `/` and `\` both work. |
+| `run` | (required) | The program. A path with a drive: `X:/setup.bat`, `X:\app\run.exe`, `C:\Windows\System32\whoami.exe`, on a mounted drive or `C:`, ending in `.exe`, `.bat`, `.cmd`, `.ps1` or `.msi`; `/` and `\` both work. Or a name without a folder: a `cmd` built-in (`dir`, `echo`, `del`, ...) or a program on the guest's PATH (`ipconfig`, `whoami.exe`, a program an earlier step installed). How each is started is in the table below. Names need Windows Server 2012 R2 or newer. |
 | `on` | `"all"` | Where: a machine name, a list of names, or `"all"` (every machine except the DC). |
 | `as` | the logged-on user | Who: `"system"` (the SYSTEM account: full rights, can install anything), or a user from the lab's `users` (a domain user in AD mode, a local user in workgroup mode). The machine's logged-on user (its `logon` user, else Administrator) runs in its desktop session; any other user is started with that user's password (no desktop). A step on the DC needs an explicit `as`. |
 | `args` | none | Command-line arguments, as one string. |
@@ -242,9 +270,39 @@ A **step**:
 | `wait` | the run's `wait` | Seconds before this step counts as still running. |
 | `keep_running` | `false` | If true, a program still running at `wait` counts as OK and is left running (servers, GUI apps). Otherwise it is stopped and the step fails with `timeout`. |
 
+**How a program is started** (the same for `wtl exec`):
+
+| `run` | started as |
+|---|---|
+| `.exe` (and a `.com` found on the PATH) | directly: `"<path>" <args>` |
+| `.ps1` | `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "<path>" <args>` |
+| `.bat`, `.cmd` | `cmd.exe /d /c ""<path>" <args>"` |
+| `.msi` | `msiexec.exe /i "<path>" /qn /norestart <args>` |
+| a `cmd` built-in | `cmd.exe /d /c <name> <args>` |
+| any other name | looked up on the PATH, then started as above by its type |
+
+The built-ins are `assoc call cd chdir cls copy date del dir echo erase for ftype if md mkdir
+mklink move path popd pushd rd ren rename rmdir set start time title type ver verify vol`, in
+any case. As in `cmd`, they win over a program of the same name. Any other name is looked up as
+given if it ends in `.exe .com .bat .cmd .ps1 .msi`, else with `.exe`, `.com`, `.bat`, `.cmd`
+added, in each PATH folder in turn. The PATH is read from the registry when the step starts, so
+a program an earlier step installed is found: the machine's PATH, and for the logged-on user
+also that user's own, with each `%NAME%` in it expanded from the registry's variables. A
+program not found fails the step with `launchfail`. A built-in, or a program found on the
+PATH, starts in the user's profile folder (`C:\WTL\run` as `system`, the public profile
+`C:\Users\Public` as another user); a path with a drive starts in its own folder. `wtl exec`
+also takes a UNC path (`\\DC1\NETLOGON\logon.bat`), started like a path from the profile folder.
+
+`args` reaches the program as written (after `${...}` in the run file is replaced). A `.bat`,
+`.cmd` or built-in runs in `cmd.exe`, which interprets `%`, `&`, `|`, `<`, `>`, `^` and quotes in
+it. For anything with nested quotes, put the command in a script on a mounted drive and run that.
+
+`msiexec` exits 3010 when the install worked but needs a restart. That is not 0: a step that
+expects it says `"expect_exit": 3010`.
+
 **Order.** Each machine runs its own steps in the order they appear in the file. Different
 machines run at the same time, so a step on CL2 does not wait for an earlier step on CL1.
-`wtl run` exits 0 if every step returned its `expect_exit`, 1 if any did not.
+`wtl test` exits 0 if every step returned its `expect_exit`, 1 if any did not.
 
 ### Variables and extends
 
@@ -268,7 +326,8 @@ environment when you run it.
 ```
 
 ```bash
-WTL_OS=single-2022 WTL_BUILD_DIR=$PWD/out WTL_EXAMPLE_SECRET=s3cr3t wtl run smoke.json
+wtl build --lab single-2022
+WTL_OS=single-2022 WTL_BUILD_DIR=$PWD/out WTL_EXAMPLE_SECRET=s3cr3t wtl test --config smoke.json --reset
 ```
 
 - **Declaring.** A name is `WTL_` + `A-Z 0-9 _`, and not one of `wtl`'s own settings
@@ -284,12 +343,12 @@ WTL_OS=single-2022 WTL_BUILD_DIR=$PWD/out WTL_EXAMPLE_SECRET=s3cr3t wtl run smok
 - **In the guest.** Every declared variable is also set in each step's environment, so a
   script can read `$env:WTL_OS` (or `%WTL_OS%`) as well as take it as an argument. Nothing
   else from the host's environment reaches the guest. `wtl` adds its own to every step:
-  `WTL_ENVIRONMENT` (the lab's or environment's name), `WTL_ENVIRONMENT_ID`, `WTL_MACHINE` (the
+  `WTL_ENVIRONMENT` (the lab's name; a thin copy's own name), `WTL_ENVIRONMENT_ID`, `WTL_MACHINE` (the
   machine's key in the lab file), `WTL_HOSTNAME` (its Windows computer name), `WTL_HOST_<KEY>`
   (every machine's computer name, e.g. `WTL_HOST_CA1`) and `WTL_RUN_ID`; these names cannot be
   declared.
 - **Computer names in the run file.** `${WTL_HOST_<KEY>}` in a step's `run` or `args` or in a
-  `mount` folder is that machine's computer name (the lab's, or a renamed environment's), so
+  `mount` folder is that machine's computer name (the lab's, or a renamed copy's), so
   `"args": "http://${WTL_HOST_CA1}/"` works in every copy.
 - **Secrets.** A `secret` variable is shown as `***` in `result.json`, in `wtl`'s output and in
   its error messages; once secret in a base file, it stays secret. The guest gets the real
@@ -313,41 +372,193 @@ A run file may build on another with `extends`:
 - `vars` merge too: the child's default wins, the host's environment wins over both, and every
   file's `${WTL_NAME}` gets the final values.
 
-**A 0 state built before step variables** (by `wtl` 0.2 or older) still substitutes `${...}`,
+**A lab built before step variables** (by `wtl` 0.2 or older) still substitutes `${...}`,
 and steps run as the logged-on user get the variables (and `WTL_ENVIRONMENT`...) in their
 environment. Steps run as `"system"` or as another user do not, because the SYSTEM worker is
-baked into the 0 state; `wtl run` warns, and `wtl rebuild LAB` fixes it (for an environment:
-`wtl rebuild LAB`, then `wtl rebuild ENV`).
+part of the saved state; `wtl test` warns, and `wtl rebuild --lab LAB` fixes it (for a thin
+copy: `wtl rebuild --lab ORIGINAL --delete-copies`, then a new `wtl copy-thin`).
 
-## What a run produces
+## What a test produces
 
-`<state folder>/<lab>/runs/<YYYYmmdd-HHMMSS>/` (and `<state folder>/<lab>/last` points at
-the latest; the state folder is `labs/state/` in the home, see `wtl home`):
+`<state folder>/<lab>/runs/test/<YYYYmmdd-HHMMSS>-<the lab's id>/` (a thin copy's own id;
+another test of the lab in the same second gets `-2`, `-3` after it), and
+`<state folder>/<lab>/last` points at the newest; the state folder is `labs/state/` in the
+home, see `wtl home`. That folder name is the run id (`WTL_RUN_ID`). A `--throwaway` test puts
+its results with the lab it copied.
 
-    result.json          the summary: lab, environment and its id, config, run id
-                         (<time>-<id>), vars (a secret one as ***),
-                         status ok|failed, and one record per step: machine, user
-                         (system|logon|user), n, script, exit, expect_exit, secs, ok
+    result.json          the summary: lab (the original), environment (the lab tested: a
+                         thin copy's own name) and its id, the machines' computer names,
+                         config, run id (the folder's name), vars (a secret one as ***),
+                         status ok|failed|timeout|error, and one record per step: machine,
+                         user (system|logon|user), n, script, exit, expect_exit, secs, ok
     config.json          a copy of the run config (as written: ${...} and extends unresolved)
     <machine>/step1out.txt, step1err.txt, ...   each step's stdout / stderr
     <machine>/screen.png                         the machine's screen at the end
     <machine>/serial.log                         the full guest event log
 
-The VMs keep running after a run so you can look around; the VNC addresses are printed.
-`wtl restore <lab>` throws everything away again.
+A lab keeps its newest 20 test results, and its newest failed one however old it is; older
+ones are deleted after a test, with a line that says so. `wtl exec` keeps each command's
+output in `<state folder>/<lab>/runs/exec/<time>-<id>/` (`stdout.txt`, `stderr.txt`, and
+`result.json` with the real exit code), the newest 20.
+
+After a test the lab stays on with the run's mounts, so you can look around over VNC (the
+addresses are printed) or with `wtl exec`. `wtl stop --lab LAB` shuts it down and keeps its
+unsaved changes; `wtl reset --lab LAB` discards them. A `--throwaway` test's copy is stopped
+and deleted at its end.
 
 ## Commands
 
-    wtl run CONFIG        restore the lab to its 0 state, boot it, run the config's steps
-    wtl up LAB            boot the lab from its 0 state and leave it running (no steps)
-    wtl status LAB        the 0 state, each machine (running / off, VNC), the last run
-    wtl restore LAB       stop the VMs and throw away everything since the 0 state (~1 s)
-    wtl stop LAB          power the VMs off, keeping their changes until the next run
-    wtl prepare LAB       build the 0 state now (the first run does it otherwise)
-    wtl rebuild LAB       delete the 0 state; the next run builds a new domain
+A lab has two layers:
 
-`LAB` may also be a run config (it names its lab). Options: `--show` opens the VM windows
-instead of VNC; `--updates` includes Windows Update when a base image has to be installed;
-`--wait S`, `--timeout-min M`.
+- its **saved state**: what `wtl build`, `wtl copy-thin` or the last `wtl save` made. It is
+  only read while the lab runs.
+- its **unsaved changes**: everything since then. `stop` and `start` keep them, `save` makes
+  them part of the saved state, `reset` discards them. A lab has unsaved changes once it was
+  started after its last `build`, `save` or `reset` (booting Windows already changes the
+  disk).
 
-Exit codes: 0 all steps passed, 1 a step failed, 2 lab error, 3 timeout.
+A lab is **cleanly stopped** when Windows shut down on every machine. It is not after
+`stop --kill`, or when a VM ended any other way (QEMU crashed, the host restarted). `save` and
+`copy-thin` need a cleanly stopped lab; starting and stopping it, or `reset`, makes it clean
+again.
+
+    wtl build     --lab LAB      build its saved state (already built: nothing to do)
+    wtl start     --lab LAB      power it on where it was, with its unsaved changes
+    wtl exec      --lab LAB --on M --run PROGRAM [--args "..."]   one command on a running lab
+    wtl stop      --lab LAB      shut Windows down cleanly, members first, the DC last
+    wtl save      --lab LAB      make its unsaved changes part of its saved state
+    wtl reset     --lab LAB      power it off and go back to its saved state
+    wtl test      --config FILE  run a run file's steps on its lab and report pass or fail
+    wtl copy-thin --lab LAB      a new lab from LAB's current state, a thin copy
+    wtl set       --lab LAB      its note, or when a thin copy expires
+    wtl rebuild   --lab LAB      delete it and build it again
+    wtl delete    --lab LAB      delete it: its disks, unsaved changes and results
+    wtl list                     every lab: original, running or off, unsaved changes, size,
+                                 expiry, note
+    wtl status    --lab LAB      one lab: its state, machines (running / off, VNC), copies,
+                                 last test
+
+- `--lab` is a lab name (every name `wtl list` shows, `labs/NAME.json` in the home, a lab
+  built into `wtl`) or the path of a lab `.json`. `start`, `stop`, `exec` and `status` also
+  take `--config FILE` instead: the lab the run file names (`start` then mounts the run file's
+  folders on the machines that have steps, and runs no steps).
+- Times have a unit: `30s`, `15m`, `2h`, `30d`.
+- stdout has only a command's result (the output of `exec`, `list` and `status`, the new
+  lab's name from `copy-thin`); all other messages go to stderr. `list` and `status` take
+  `--json`.
+- `wtl <command> --help` lists every option.
+
+**build, rebuild, delete.** `build` installs missing base images first; `--updates` also
+installs Windows Update into them (hours). `--timeout` (default 2h) counts from when the base
+images exist. `--show` opens the machines' windows instead of printing VNC addresses.
+`rebuild` and `delete` refuse while the lab runs; `rebuild` of a thin copy is an error (delete
+it and `copy-thin` again). `delete` also works on an original or a copy whose lab file is gone
+(or no longer loads), as long as `wtl list` shows it: it refuses while that lab runs (and
+names the QEMU pids to end, as `wtl stop` cannot open it), and `--delete-copies` works as usual.
+
+**build-image.** `wtl build` installs a missing base image itself; `wtl build-image --os OS`
+installs one now (`--updates`, `--iso`, `--name`, `--timeout`, default 12h). An image that
+exists is kept unless `--replace` is given, which installs it again. Labs whose disks are built
+on the old image would break, so `--replace` refuses while there are any, unless
+`--delete-labs` is given: that deletes them and their copies once the new image is installed
+(the copies before their originals, and nothing at all unless every one of them could be
+locked). `--delete-labs` refuses while one of them runs, before the install and again before
+the swap; it never stops a lab. The new install is staged next to the old image
+(`<image>.qcow2.partial`, `<image>.vars.fd.partial`, `<image>.json.partial`, and
+`<image>.swap.json`) and swapped in at the end, under the image's lock, which `wtl build` and
+`wtl rebuild` hold while they make disks on the image. Just before the swap the labs on the
+image are looked up again: one that was built on it during the install was not confirmed, so
+the swap is refused and the new install is kept. Running the same `wtl build-image ...
+--replace` again swaps the kept install in without installing again. A swap that was cut off
+halfway is finished by the next `wtl build-image` or `wtl build` that uses the image; running
+the same `wtl build-image ... --replace` again finishes it and installs nothing. One
+`wtl build-image --replace` of an image runs at a time: a second one is refused at once.
+
+**start.** Never builds. Machines that run already are left alone. The DC boots first, then
+the members; `start` waits for their logon (`--timeout`, default 30m, or 3h when a machine it
+boots is emulated, i.e. has no hardware virtualization for its CPU). `--mount X=./app` mounts
+a host folder as drive `X:` on every machine; repeat it for more (the limit is under
+[the run config](#the-run-config)'s mounts). `--config FILE` instead mounts the run file's
+folders on the machines that have steps, as `wtl test` does. Mounts are not remembered: give
+them on every `start`. `--show` opens the windows. `--mount`, `--config` or `--show` on a lab
+whose machines run with other mounts or windows is refused: stop it first. It warns when a
+machine's Windows evaluation has run out or runs out within 7 days (Server 2012 R2 and newer:
+each one reports it after its logon, and `wtl` keeps it in `<machine>.license.json`).
+
+**stop.** Waits up to 6 minutes (longer for an emulated machine) for each machine to power
+off. If one does not, `stop` leaves it running, names it and exits 1; `stop --kill` cuts the
+power (the changes are kept, but the lab is not cleanly stopped).
+
+**save, copy-thin, reset.** `save` and `copy-thin` stop a running lab first (and say so; it
+stays off), so the DC and its members are consistent. If a machine does not shut down in time,
+they give up before touching any disk. UEFI variables are part of the state, like the disks.
+A `save` that was cut off (`wtl` killed, the host lost power) is finished by the next command
+on that lab (or on a copy of it), holding the saved state's exclusive lock, so it is refused
+while a `copy-thin` or a `--throwaway` test reads that saved state. If a file the save had
+merged is lost, `wtl` refuses to finish it and says so: nothing more is changed, the unsaved
+changes are kept, and deleting the journal it names gives that save up.
+
+- `copy-thin` makes a new lab, a **thin copy**, which stores only what differs from its
+  original and reads the rest from it. Its saved state is LAB's current state, unsaved changes
+  included; LAB keeps its saved state and its unsaved changes. `--name golden` names it
+  (default: the original's name and 4 random characters, `school-k7q3`), and stdout gets the
+  name. `--note` describes it. `--rename-machine CL1=CL9` gives a machine a new Windows
+  computer name in the copy (it boots, renames and shuts down: minutes). More in
+  [ENVIRONMENTS.md](ENVIRONMENTS.md).
+- A thin copy expires after 30 days without use (`--expires 30d`, or `never`; `wtl set`
+  changes it). The first `start`, `test` or `copy-thin` that finds it expired warns, and one
+  at least 7 days later deletes it. Originals never expire.
+- An original with thin copies cannot `save`, `rebuild` or `delete`, because its saved state
+  is what they read: these list the copies and refuse. `--delete-copies` deletes them first.
+
+**test.** Never builds.
+
+- no flag: tests in the lab, and refuses when the lab has unsaved changes (a running lab
+  always has them).
+- `--reset`: discards the unsaved changes first. This is how to repeat a test.
+- `--throwaway`: tests in a temporary thin copy of the lab's saved state, deleted afterwards.
+  It works while the lab runs; its unsaved changes are neither used nor touched.
+- `--lab` tests in another lab than the run file names; `--wait` and `--timeout` override the
+  file's `wait` and `timeout_min`; `--show` opens the windows.
+
+Exit codes: 0 ok (every step passed), 1 a step failed (or `stop` could not power a machine
+off), 2 error, 3 timeout. `wtl exec`: below.
+
+### wtl exec
+
+    wtl exec --lab school --on CL1 --run X:/smoke.exe --args "--fast"
+    wtl exec --lab school --on CL1 --as system --run ipconfig --args /all
+
+Runs one command on a machine of a running lab and prints its output (not on Server 2003 R2
+and 2008 R2).
+`--run` is started like a step's `run` (the table under [the run config](#the-run-config)).
+`--on` can be left out when the lab has one machine. `--as` is `logon` (the machine's
+logged-on user, the default), `system` or a lab user. `--timeout` (default 10m) stops the
+command. The mounted folders are refreshed first, so the host's current files are used
+(`--no-refresh` skips that). With `--config`, the run file's variables are set in the
+command's environment.
+
+`--args` is one string and reaches the program unchanged: `wtl` adds no quotes and replaces no
+`${...}` (read a variable in the guest instead: `%WTL_MACHINE%`, `$env:WTL_MACHINE`). Quote it
+once for the host's shell; in bash, single quotes keep everything inside as it is:
+
+| the program should get | in bash |
+|---|---|
+| `/all` | `--args /all` |
+| `-Verbose` | `--args -Verbose` |
+| `-Name "My App" -Force` | `--args '-Name "My App" -Force'` |
+| `"C:\Program Files\app"`, one argument with a space | `--args '"C:\Program Files\app"'` |
+| a quote inside a quoted argument | a script on a mounted folder (below) |
+
+A `.bat`, `.cmd` or built-in gets `--args` through `cmd.exe`, which interprets `%`, `&`, `|`,
+`<`, `>`, `^` and quotes in it: `--args '%TEMP%'` is the guest's temp folder, and
+`--run echo --args 'a & del x'` also runs `del x`. An `.exe`, `.ps1` or `.msi` gets the string
+as its command line, which the program splits by the usual Windows rules (spaces separate,
+`"..."` groups). For anything with nested quotes, put the command in a script on a mounted
+folder and run that.
+
+Exit: the command's exit code; 124 when it ran past `--timeout` and was stopped, 125 when
+`wtl exec` itself failed (the lab is not running, a bad option, ...), 127 when the program
+could not be started, 130 after Ctrl-C. Linux and macOS pass on only 0-255, so any other code
+(such as `msiexec`'s 3010) is 1 there; the real code is printed and kept in the result's
+`result.json`.

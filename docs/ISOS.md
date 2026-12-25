@@ -42,8 +42,8 @@ Experience*. Client media install Pro with Microsoft's generic key (not activate
 
 Microsoft never published a free *installation* ISO for Server 2003 R2 or 2008 R2 — only
 pre-installed **VHD Test Drive images**. So for these two, `wtl` imports the VHD as the base
-image instead of installing from an ISO; everything after that (the 0 state, runs, restore) is
-the same as any other lab.
+image instead of installing from an ISO; everything after that (`wtl build`, tests, `wtl reset`)
+is the same as any other lab.
 
 | Lab key | Windows | Source |
 |---------|---------|--------|
@@ -100,25 +100,31 @@ Extra things that apply only to these OSes:
 - They run **standalone only** for now: one machine, workgroup mode, no AD role, no server
   roles/features and no lab LAN. `wtl` refuses an AD or multi-machine lab on them before boot.
   Steps run as `system` or as the machine's logon user; a step `as` another lab user is not
-  supported on Server 2003 yet.
+  supported on Server 2003 yet. `wtl exec` needs Server 2012 R2 or newer, so it does not work
+  on them.
   (From Server 2012 R2 on, everything — AD, roles, multi-machine — works as documented.)
+- **No evaluation report.** The Test Drive VHDs' evaluation ran out long ago; they keep
+  working, with a watermark, and a newly imported image is no different. So their machines send
+  no `LAB_LICENSE`, `wtl list` shows no evaluation end for them and `wtl start` does not warn.
+  (From Server 2012 R2 on, each machine reports its evaluation's time left after its logon.)
 
 The evaluation terms of the Test Drive VHDs are Microsoft's; read the license in the download
 and use them within it.
 
 ## Checking an ISO
 
-    wtl check-iso                              # every ISO in the ISO folder: build, CPU, editions,
-                                               # and which lab key it serves
-    wtl check-iso FILE.iso --sha256 HASH       # also: is it byte-for-byte what Microsoft published
+    wtl check-iso                                 # every ISO in the ISO folder: build, CPU,
+                                                  # editions, and which lab key it serves
+    wtl check-iso --file FILE.iso --sha256 HASH   # also: is it byte-for-byte what Microsoft
+                                                  # published
 
 Microsoft's download pages list a SHA-256 for every language; compare it before you use an
 ISO. For example the English Windows 11 Arm64 ISO (26H2) is
 `8992F2D2CFD2FA647E579E9EB31FC21F34DA8333C29B6170FDE17D2ED6623E9C`. `wtl check-iso` needs no
 other tool (on a 8.5 GB ISO the hash takes a few minutes).
 
-    wtl doctor                                 # this host: QEMU per CPU, acceleration,
-                                               # firmware, disk space, ISO -> lab key
+    wtl doctor                                    # this host: QEMU per CPU, acceleration,
+                                                  # firmware, disk space, ISO -> lab key
 
 A disc with no `sources/install.wim` (a Features-on-Demand / LOF disc) is not an installation
 ISO and is skipped.

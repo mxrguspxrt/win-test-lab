@@ -6,11 +6,15 @@ A tool to test Windows software on QEMU/KVM: on one or more standalone Windows m
 (workgroup mode) or inside a small Active Directory domain (AD mode: one machine has the
 `ad-ds` role, any Server version; the others join, any OS). Machines can carry extra server
 roles (`ad-cs`, `dhcp`, `iis`), Windows features and per-machine setup scripts, all baked into
-the 0 state. A lab is `labs/<name>.json` or a `lab.json` in another project, built once into a
-frozen "0 state", and reset to it before every run. A run config (`examples/configs/*.json`,
-or a project's `wintest/*.json`) names its lab by name or path, mounts host folders and runs
-programs on chosen machines as chosen users. Keep it simple: 0 state, run the program, see
-if it works, restore, deploy the new version. No snapshot juggling.
+the saved state. A lab is `labs/<name>.json` or a `lab.json` in another project, built once
+(`wtl build`) into its **saved state**; everything a running lab changes is its **unsaved
+changes**, which `wtl stop`/`start` keep, `wtl save` merges into the saved state and
+`wtl reset` discards. A **thin copy** (`wtl copy-thin`) is a lab of its own whose disks hold
+only what differs from its original's saved state. A run config (`examples/configs/*.json`, or
+a project's `wintest/*.json`) names its lab by name or path, mounts host folders and runs
+programs on chosen machines as chosen users (`wtl test`). Keep it simple: saved state, run the
+program, see if it works, reset, deploy the new version. Two layers per lab, copies one level
+deep on their original: no snapshot trees.
 
 The host side is the Rust crate at the repository root (crate `win-test-lab` on crates.io,
 binary `wtl`). The guest side is PowerShell in `guest/`, compiled into `wtl` (with
@@ -75,44 +79,92 @@ Read [SPEC.md](../SPEC.md) for the design and [docs/CONFIG.md](CONFIG.md) for th
   (compiled in by `embed.rs`) and the package's `include` list in Cargo.toml; data paths go
   through `src/home.rs`. Check with `cargo package --list` and a `cargo install --path .`
   run from an empty folder.
+- **Only `reset`, `test --reset`, `rebuild`, `delete`, `build-image --delete-labs` and expiry
+  discard unsaved changes.** `start`, `stop`, `exec` and `test` never do. A 0.8.0 form that
+  still discards them (`run`, `up`) says so on stderr; the 0.8.0 `up/run --new` is now
+  `copy-thin`, which shuts a running source down and takes its unsaved changes into the copy.
+- **Never delete or replace a disk another lab reads from.** Which file a disk reads from comes
+  from its qcow2 header (`src/layers.rs`), never from names, `env.json` or QEMU. Before deleting
+  or replacing a disk, scan every lab's chains (including `frozen/**` of 0.8.0 copies and
+  `+wtl/tmp/**`).
+- **A lab is in its old or its new state, never a mix.** `save` stages every machine's disk and
+  UEFI variables, writes a journal, then swaps; `copy-thin` builds in `+wtl/tmp/` and renames
+  the folder when complete. The next command that locks the lab finishes or cleans up an
+  interrupted one (a save's journal under the saved state's exclusive lock; a journal whose
+  staged file is lost is refused loudly and the unsaved changes are kept). Both work on staged
+  copies only, never on the lab's own files. A base image is one set too: `build-image` stages
+  `<image>.qcow2.partial`, `.vars.fd.partial`, `.json.partial` and `<image>.swap.json`
+  (`ready`, then `swapping`) and swaps them in under the image's exclusive lock
+  (`+wtl/locks/image-<name>.lock`, which `wtl build` / `rebuild` hold shared while they make
+  disks on the image); a swap killed half way is finished by the next `build-image` or `build`.
+  `build-image` holds `+wtl/locks/image-<name>.build` exclusive for its whole run, so a second
+  one of the same image is refused at once and never touches the first one's staged set.
+- **Every command has named flags; the 0.8.0 forms stay** (hidden in `--help`, one
+  `wtl: deprecated, use: ...` line on stderr with the exact replacement). stdout carries only a
+  command's result; messages go to stderr. Times take a unit (`util::parse_duration`).
 - Mind the host: each VM takes 3-4 GB of RAM and 2 vCPUs; a 3-machine lab wants ~12 GB free.
 
 ## Where things are
 
-    src/main.rs              the `wtl` command line
-    src/lab.rs               the lab commands (run/up/restore/stop/status/prepare/rebuild,
-                             doctor, check-iso, home, init); build_base_images
+    src/main.rs, cli.rs      the `wtl` binary; the command line (shared with the `wtl/` crate)
+    src/lab.rs               the commands' flags (`Cmd`, `AFTER_HELP`) and the 0.8.0 forms
+                             (`run`, `up`, `exec LAB -- ...`, ...) with their deprecation lines;
+                             doctor, check-iso, home, init; build_base_images
+    src/labrun/ops.rs        the commands: build, rebuild, delete, start, stop, reset, save,
+                             copy-thin, set, test (--reset, --throwaway), list, status, exec;
+                             recovery, expiry, results
+    src/layers.rs            qcow2 backing chains, who depends on which file, flatten
+    src/lock.rs              per-lab file locks (`+wtl/locks/<name>.saved|.live`) and base-image
+                             locks (`+wtl/locks/image-<name>.lock`)
+    src/envs.rs              thin copies' env.json (0.8.0's environments, `frozen/`)
     src/home.rs              the home: --home / WTL_HOME / wtl.json / user config / data folder
     src/assets.rs, embed.rs  guest/, lib/oslist.conf, labs/*.json built into the program
-    src/build.rs             `wtl build-image`: an unattended Windows install
+    src/build.rs             `wtl build-image`: an unattended Windows install, staged and
+                             swapped in (`<image>.swap.json`)
     src/labdef.rs            LabDef/RunDef (raw serde) -> Lab/Run (resolved, validated)
-    src/labrun.rs            MultiLab: 0 state, boot, control + mount discs, steps, result.json
+    src/labrun.rs            MultiLab: the build, boot, control + mount discs, steps, result.json
     src/labrun/exec.rs       `wtl exec`: the exec drive, refreshed mounts, QMP disc changes
     src/qemu.rs              Env (WTL_* settings) and the QEMU argv
     src/{qmp,serialwait,outputs,mkiso,winiso,oslist,sys,util,logx,pyjson,schema,sha256}.rs
     tests/fake_lab.rs        end-to-end suite; one binary that is the test driver, a fake
                              qemu-system-x86_64 (simulates guest/lab.ps1 from the control disc)
-                             and a fake qemu-img
+                             and a fake qemu-img (real qcow2 headers, create/commit/rebase);
+                             its scenarios are in tests/fake_lab/*.rs
     guest/lab.ps1            rename, DC promotion, users/groups, join, autologon, the build-time
                              "configure" phase (roles ad-cs/dhcp/iis, features, setup), run steps
-    guest/labsvc.ps1         SYSTEM worker: mounts, steps as system / as another user
+    guest/labsvc.ps1         SYSTEM worker: mounts (Set-MountLetter), steps as system / as
+                             another user
     guest/agent.ps1          logon agent (COM1)
     guest/setup.ps1          base-image first logon
     labs/*.json, examples/configs/*.json, schema/*.json
 
 State on disk (git-ignored, in the home; a checkout is its own home): `images/` (base
-images), `labs/state/<lab>/` (0 state, overlays, serial logs, `runs/<id>/`), `iso-files/`,
-`runs/` (base-image build scratch). `wtl home` shows where each one is.
+images; a new install staged as `<image>.*.partial` + `<image>.swap.json`),
+`labs/state/<lab>/` (per machine `<vm>-0.qcow2` = saved state, `<vm>.qcow2` = unsaved
+changes, `<vm>-0-*.fd`/`<vm>-*.fd` = saved/current UEFI variables, `<vm>.clean` = its last stop
+was clean, `<vm>.license.json` = its last `LAB_LICENSE` (`.license.wait` while one is still
+due); `0-state.json` = built, `env.json` = a thin copy; serial logs; `runs/test/<id>/` with
+id `<YYYYmmdd-HHMMSS>-<lab id>[-N]` (= `WTL_RUN_ID`), `runs/exec/<id>/`), `labs/state/+wtl/`
+(locks, journal, tmp; no lab can be called `+...`), `iso-files/`, `runs/` (base-image build
+scratch). `wtl home` shows where each one is.
 
 ## When you change things
 
-- `guest/lab.ps1`: shipped on the control disc at every boot, so the next `wtl run` uses it,
-  except what the 0-state build bakes in (rename, promotion, users, join, autologon, the
-  `WTL-Svc` task): for those, `wtl rebuild <lab>` and run again.
-- `guest/labsvc.ps1`: copied into the 0 state, so `wtl rebuild <lab>`.
+- `guest/lab.ps1`: shipped on the control disc at every boot, so the next `wtl start` or
+  `wtl test` uses it, except what the build bakes in (rename, promotion, users, join,
+  autologon, the `WTL-Svc` task): for those, `wtl rebuild --lab <lab>` (it builds again) and
+  test again.
+- `guest/labsvc.ps1`: copied into the saved state, so `wtl rebuild --lab <lab>`. Labs built
+  before keep their old worker: what lab.ps1 asks of it must keep working with every version
+  (an older worker ignores a request's `env` and `reserved`, and may take a clashing letter
+  away from a wtl disc, where this one moves a `WTL...` disc - an earlier mount, `WTLEXEC`,
+  `WTL_LAB` - to a free letter that is none of the run's).
 - `guest/setup.ps1`, `guest/autounattend*.xml.tmpl`, `guest/reseal.xml.tmpl`: these make the
-  base images; delete `images/<os>.qcow2` (and any older `images/<os>-*.qcow2`) and the lab's
-  0 state.
+  base images; `wtl build-image --os <os> --replace --delete-labs` installs a new one and
+  deletes the labs built on the old one (and their copies) just before it swaps it in, then
+  `wtl build --lab <lab>`. It refuses while one of those labs runs (stop them first); a lab
+  built on the old image during the install refuses the swap and keeps the new install, which
+  the same command run again swaps in without installing again.
 - Base images are sysprep-generalized (one per OS, every role): a member made from an image
   that was not would share the DC's SID, which is the domain's, and could not join.
 - `src/*`: `cargo build --release` (then `target/release/wtl`). A `wtl` built in a checkout
@@ -130,9 +182,29 @@ images), `labs/state/<lab>/` (0 state, overlays, serial logs, `runs/<id>/`), `is
     cargo package --list                 # what would be published
 
 Anything touching the guest or the boot sequence also needs a real run, in each mode it
-affects: `wtl rebuild single-2019 && WTL_OS=2019 wtl run examples/configs/single-smoke.json`
-(workgroup, ~10 min) and `wtl rebuild mixed && wtl run examples/configs/mixed-smoke.json`
-(AD, ~30 min).
+affects: `wtl rebuild --lab single-2019 && WTL_OS=2019 wtl test --config
+examples/configs/single-smoke.json` (workgroup, ~10 min) and `wtl rebuild --lab mixed &&
+wtl test --config examples/configs/mixed-smoke.json` (AD, ~30 min). Anything touching disks,
+UEFI variables or copies: `save`, `copy-thin` and `reset` on one machine and on an AD lab.
+
+The fake suite has hooks for what a real VM cannot do on demand. In `wtl`:
+`WTL_TEST_CRASH_AT` (wtl exits 99 there: `save:staged`, `save:journal`,
+`save:swapped-disk-<vm>`, `save:swapped-<vm>`, `copy:staged`, `copy:before-rename`,
+`copy:rename-pending`, `image:ready`, `image:journal`, `image:swapped-vars`,
+`image:swapped-json`, `image:swapped-image`), `WTL_TEST_WAIT_AT=<point>=<file>` (wtl creates
+the file there and waits, up to 2 min, until it is deleted; the point is `image:ready` or
+`image:rescanned`),
+`WTL_TEST_FREE_BYTES` (free disk space), `WTL_TEST_NOW` (the clock, for expiry),
+`WTL_TEST_STOP_TIMEOUT` (how long `stop` waits), `WTL_TEST_FAST` (no settle sleeps). In the
+environment of the fake QEMU and qemu-img: `FAKE_IGNORE_POWERDOWN=<vm>`,
+`FAKE_IMG_FAIL=<subcommand>[,...]`, `FAKE_IMG_SLEEP=<subcommand>:<ms>`,
+`FAKE_LICENSE_MINUTES=<n>` (an evaluation edition reports n minutes left after its ready
+event), `FAKE_LICENSE_DELAY_MS=<ms>` (its licensing query takes that long),
+`FAKE_RENAME_FAIL` (`--rename-machine` fails), `FAKE_VNC_STEAL`, `FAKE_OLD_QEMU`,
+`FAKE_QEMU_MAX_LIFETIME`. In a step's or `wtl exec`'s program (a file on a mounted folder):
+`FAKE_EXIT=<n>`, `FAKE_LAB_FAIL`, `FAKE_HANG` (a step stops the guest; an exec runs until its
+timeout or a cancel), `FAKE_CRASH` (kills the VM), `FAKE_SHOW_DISK` (adds the content keys of
+the disk the guest runs on to the output). tests/fake_lab.rs's header has the details.
 
 Publishing to crates.io only after the maintainer has reviewed the package and said yes: a
 published version can never be replaced, only yanked.
@@ -146,18 +218,22 @@ published version can never be replaced, only yanked.
   promotion before joins work (the join retries for 20 min).
 - A plain domain user cannot call `Stop-Computer`: the host powers machines off over ACPI.
 - `Add-ADGroupMember` needs the group to exist: `New-LabUser` creates missing groups.
-- The 0-state build must boot the `-0.qcow2` disks themselves, not an overlay on them, or the
-  domain ends up in a throwaway disk.
+- The build must boot the `-0.qcow2` (saved state) disks themselves, not an overlay on them,
+  or the domain ends up in the unsaved changes, which `reset` throws away.
 - `setup.ps1` must install the `WTL-Agent` autostart after `BUILD_DONE`: an agent started
   during the same logon holds COM1 and the host never sees `BUILD_DONE`.
 - Steps "as" another user: `Process.Start` with credentials (CreateProcessWithLogonW) does not
   work from LocalSystem; labsvc.ps1 uses `LogonUser` + `CreateProcessAsUser`, with the output
   files opened by SYSTEM and inherited (the user has no rights on `C:\WTL`).
 - A lab file outside the home's `labs/` (and not a built-in lab) gets a state name with a hash
-  of its path: moving a project's `lab.json` means a new 0 state (or set `"name"`).
-- Roles/features/setup are baked into the 0 state in a build-only `configure` phase, so they
-  are on the **build** control disc only (empty on a run disc) and changing them needs
-  `wtl rebuild`. A member with config stays the (domain) Administrator for that phase, because
+  of its path: moving a project's `lab.json` means a new lab to build (or set `"name"`).
+  `0-state.json` records the lab file, so `--lab lab-3f9a1c2b` (what `wtl list` shows) works,
+  everywhere a lab is named (`ops::lookup_name`: `--lab`, a run file's `lab`, `wtl test
+  --lab`). `wtl delete --lab` also takes a lab or copy whose lab file is gone (refused while it
+  runs; the 0.8.0 `wtl rm` stops it hard).
+- Roles/features/setup are baked into the saved state in a build-only `configure` phase, so
+  they are on the **build** control disc only (empty on a run disc) and changing them needs
+  `wtl rebuild --lab`. A member with config stays the (domain) Administrator for that phase, because
   `ad-cs`/`dhcp`-in-AD need that token, then reboots into its `logon` user. `ad-cs` requires an
   AD lab; roles/features need a server OS (checked before boot). A member has no
   ActiveDirectory PowerShell module: `ad-cs` uses ADSI (RootDSE, the template and

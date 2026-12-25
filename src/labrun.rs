@@ -32,7 +32,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 mod exec;
-pub use exec::{run_exec, ExecReq, EXIT_CANCELLED, EXIT_ERROR, EXIT_LAUNCH, EXIT_TIMEOUT};
+pub mod ops;
+pub use exec::{win_quote, ExecReq, EXIT_CANCELLED, EXIT_ERROR, EXIT_LAUNCH, EXIT_TIMEOUT};
 
 /// Administratively-scoped IPv4 multicast group for the lab LAN (239.0.0.0/8 is site-local
 /// and never routed off the host). Labs are isolated by their unique `lan_port`, not the group.
@@ -175,7 +176,10 @@ struct LabUser<'a> {
 
 #[derive(Serialize)]
 struct LabRun<'a> {
-    /// the drive letters this machine mounts (a subset of the run's mounts: those its steps use)
+    /// the test run's id (empty for `wtl start`): the guest writes `C:\WTL\run\<id>.done` once
+    /// its steps are done and never runs the steps of a run id that is done again (a reboot)
+    id: &'a str,
+    /// the drive letters this machine mounts
     mounts: Vec<LabMount<'a>>,
     steps: Vec<LabStep<'a>>,
     wait: i64,
@@ -253,6 +257,18 @@ struct ZeroState {
     /// older `wtl` until something needs it ([`MultiLab::zero_id`])
     #[serde(default)]
     id: String,
+    /// the lab file it was built from (an original; empty in a copy and in one built by an
+    /// older `wtl`): what makes a state name like `lab-3f9a1c2b` usable as `--lab`
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    lab_file: String,
+    /// `wtl set --note` on an original (a copy keeps its note in env.json)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    note: String,
+}
+
+/// A 0-state.json, or the default when it is missing or unreadable.
+fn read_zero(p: &Path) -> ZeroState {
+    std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
 /// What this program's guest scripts can do once baked into a 0 state: `step-env` = the
@@ -302,6 +318,9 @@ pub struct MultiLab {
     cmd: &'static str,
     /// the state name (`<state_dir>/<name>/`)
     name: String,
+    /// what its QEMU processes are called: `lab-<qemu_tag>-<machine>` (the name, except in a
+    /// throwaway test)
+    qemu_tag: String,
     /// how to name this lab on the `wtl` command line in hints: the name for a lab in the
     /// home's labs/ or a built-in one, the lab file's path for one anywhere else
     arg: String,
@@ -323,8 +342,13 @@ pub struct MultiLab {
     rename_from: IndexMap<String, String>,
     show: bool,
     wait_s: i64,
-    timeout_min: i64,
+    /// the whole command's limit (seconds), shown in timeout messages
+    timeout_s: u64,
+    /// the lab's state folder: its overlays, current UEFI variables, discs, logs
     state: PathBuf,
+    /// where its saved state is (`<vm>-0.qcow2`, saved variables, 0-state.json): the state
+    /// folder, except for a throwaway test, which runs on its lab's saved state
+    zero_dir: PathBuf,
     zero_done: PathBuf,
     deadline: Instant,
     vms: Vec<Vm>,
@@ -334,6 +358,10 @@ pub struct MultiLab {
     /// ([`MultiLab::restart_vm`])
     media: HashMap<String, (PathBuf, Vec<PathBuf>)>,
     qmp_tcp: bool,
+    /// a throwaway test (`test --throwaway`): its folder, logs included, is deleted when it ends
+    throwaway: bool,
+    /// a throwaway test's results folder: where a failure's logs and screenshot are kept
+    results: Option<PathBuf>,
 }
 
 impl Vm {
@@ -405,20 +433,6 @@ pub fn state_name(home: &Home, lab_file: &Path, lab: &Lab) -> String {
 /// An environment to act on instead of the lab itself: its name and `env.json`.
 pub type EnvTarget = (String, EnvFile);
 
-/// Build a [`MultiLab`] and dispatch CMD; returns the exit code. `lab_file` is the lab JSON;
-/// `config`/`run` are set for `run`; `env` is set to act on one of the lab's environments.
-pub fn run(
-    cmd: &'static str,
-    lab_file: &Path,
-    config: Option<PathBuf>,
-    run: Option<Run>,
-    lab: Lab,
-    opts: &RunOpts,
-    env: Option<EnvTarget>,
-) -> i32 {
-    exit_code(MultiLab::new(cmd, lab_file, config, run, lab, opts, env).and_then(|mut l| l.dispatch()))
-}
-
 /// The exit code of a command's result: an error that is a known exit code carries it (the
 /// reason was printed already), any other error is printed and is 2.
 pub fn exit_code(r: Result<i32>) -> i32 {
@@ -441,12 +455,14 @@ pub struct RunOpts {
     pub show: bool,
     /// install missing base images with Windows Update (hours)
     pub updates: bool,
-    /// --wait: overrides the run's `wait`
+    /// --wait: overrides the run's `wait` (seconds)
     pub wait: Option<i64>,
-    /// --timeout-min: overrides the run's `timeout_min`
-    pub timeout_min: Option<i64>,
-    /// `status LAB/MACHINE`: only this machine
+    /// --timeout: the whole command's limit in seconds (overrides the run's `timeout_min`)
+    pub timeout: Option<u64>,
+    /// `--on MACHINE`: only this machine
     pub machine: Option<String>,
+    /// a throwaway test: run as this lab name in this folder, on the saved state in `zero_dir`
+    pub throwaway: Option<(String, PathBuf, PathBuf)>,
 }
 
 // --------------------------------------------------------------- environments
@@ -456,158 +472,13 @@ pub struct RunOpts {
 pub fn open_env(home: &Home, name: &str) -> Result<Option<(PathBuf, Lab, EnvTarget)>> {
     let Some(f) = envs::load(home, name)? else { return Ok(None) };
     if !f.lab_file.is_file() {
-        bail!("environment {}: its lab file {} is gone (wtl rm {} deletes the environment)", name, f.lab_file.display(), name);
+        bail!("lab {}: the lab file of its original, {}, is gone (wtl delete --lab {} deletes the copy)", name, f.lab_file.display(), name);
     }
     let mut lab = load_lab(&f.lab_file)?;
     if let (Some(n), Some(p)) = (lab.network.as_mut(), f.lan_port) {
         n.lan_port = p;
     }
     Ok(Some((f.lab_file.clone(), lab, (name.to_string(), f))))
-}
-
-/// `wtl up LAB --new`, `wtl run --new`: build the lab's 0 state if it has none, then make a new
-/// environment of it (named `<lab>-<name>`, or `<lab>-<4 random>`), or of the environment
-/// `from` (a copy of a copy is refused). With `renames` (`--rename` items), its machines are
-/// renamed right away, which takes a few minutes. Returns it, ready to boot.
-pub fn spawn(
-    lab_file: &Path,
-    lab: Lab,
-    opts: &RunOpts,
-    from: Option<EnvTarget>,
-    name: Option<&str>,
-    note: &str,
-    renames: &[String],
-) -> Result<(PathBuf, Lab, EnvTarget)> {
-    envs::check_note(note)?;
-    let mut parent = MultiLab::new("prepare", lab_file, None, None, lab, opts, from)?;
-    let code = parent.dispatch()?;
-    if code != 0 {
-        return Err(Exit(code).into());
-    }
-    let (env_name, f) = parent.spawn_env(name, note, renames)?;
-    let home = parent.env.home.clone();
-    if f.rename_state.is_some() {
-        let (lf, l, t) = open_env(&home, &env_name)?.ok_or_else(|| anyhow!("environment {} was not saved", env_name))?;
-        let mut e = MultiLab::new("rename", &lf, None, None, l, opts, Some(t))?;
-        let mut arches: Vec<Arch> = e.vms.iter().map(|v| v.arch()).collect();
-        arches.dedup();
-        e.env.check_tools(&arches)?;
-        sys::install_interrupt_handler();
-        e.rename_and_save()?;
-    }
-    open_env(&home, &env_name)?.ok_or_else(|| anyhow!("environment {} was not saved", env_name))
-}
-
-/// `wtl rm ENV`: stop an environment's VMs and delete its folder (disks, results). The lab's
-/// frozen 0 state goes with the last environment that uses it.
-pub fn remove_env(name: &str) -> i32 {
-    exit_code((|| {
-        let home = Home::resolve()?;
-        let f = match envs::load(&home, name)? {
-            Some(f) => f,
-            None if home.state_dir.join(name).join("0-state.json").is_file() => {
-                bail!(
-                    "{} is a lab, not an environment: wtl rm deletes only environments (wtl rebuild {} deletes a lab's 0 state)",
-                    name,
-                    name
-                )
-            }
-            None => bail!("no environment {} (wtl list shows them)", name),
-        };
-        let copies: Vec<String> = envs::all(&home).into_iter().filter(|(_, e)| e.parent() == name).map(|(n, _)| n).collect();
-        if !copies.is_empty() {
-            bail!("{} has copies ({}): wtl rm them first", name, copies.join(", "));
-        }
-        let state = home.state_dir.join(name);
-        match open_env(&home, name) {
-            Ok(Some((lab_file, lab, target))) => {
-                MultiLab::new("restore", &lab_file, None, None, lab, &RunOpts::default(), Some(target))?.restore()?
-            }
-            Ok(None) => {}
-            Err(e) => warn(&format!("{:#}; deleting it without stopping its VMs", e)),
-        }
-        // its LAN hub, if any, holds its log in the folder (Windows cannot delete an open file)
-        lanhub::stop(&state);
-        std::fs::remove_dir_all(&state).with_context(|| format!("cannot delete {}", state.display()))?;
-        envs::gc_frozen(&home, &home.state_dir.join(f.parent()));
-        ok(&format!("environment {} deleted (lab {} and its other environments untouched)", name, f.lab));
-        Ok(0)
-    })())
-}
-
-/// `wtl run --new --rm`: move the environment's last results into its lab's runs/ (as
-/// `<time>-<environment>`), then delete it. Returns the exit code of the deletion.
-pub fn keep_results_and_remove(name: &str) -> i32 {
-    exit_code((|| {
-        let home = Home::resolve()?;
-        let f = envs::load(&home, name)?.ok_or_else(|| anyhow!("no environment {}", name))?;
-        let state = home.state_dir.join(name);
-        let last = state.join("last");
-        let res = match std::fs::symlink_metadata(&last) {
-            Ok(md) if md.file_type().is_symlink() => Some(util::canon(&last)),
-            Ok(_) => read_trim(&last).map(|t| util::canon(&state.join(t))),
-            Err(_) => None,
-        };
-        if let Some(res) = res.filter(|r| r.is_dir()) {
-            let runs = home.state_dir.join(&f.lab).join("runs");
-            std::fs::create_dir_all(&runs).with_context(|| format!("cannot create {}", runs.display()))?;
-            let dst = runs.join(format!("{}-{}", util::basename(&res.to_string_lossy()), name));
-            std::fs::rename(&res, &dst).with_context(|| format!("cannot move {} to {}", res.display(), dst.display()))?;
-            ok(&format!("results kept: {}", dst.display()));
-        }
-        Ok(0)
-    })())
-    .max(remove_env(name))
-}
-
-/// `wtl list`: every lab with a 0 state and every environment, with its id, whether it is
-/// running, and its note.
-pub fn list() -> i32 {
-    exit_code((|| {
-        let home = Home::resolve()?;
-        let running = |state: &Path, machines: &[String]| {
-            machines.iter().any(|m| read_trim(&state.join(format!("{}.pid", m))).and_then(|p| p.parse().ok()).is_some_and(sys::pid_alive))
-        };
-        let envs = envs::all(&home);
-        let mut labs: Vec<String> = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(&home.state_dir) {
-            for e in rd.flatten() {
-                let n = e.file_name().to_string_lossy().into_owned();
-                if e.path().join("0-state.json").is_file() && !envs.iter().any(|(en, _)| *en == n) {
-                    labs.push(n);
-                }
-            }
-        }
-        labs.sort();
-        // environments of a lab without a 0 state of its own (rebuilt and not built since) too
-        for (_, f) in &envs {
-            if !labs.contains(&f.lab) {
-                labs.push(f.lab.clone());
-            }
-        }
-        if labs.is_empty() {
-            println!("no labs with a 0 state yet (wtl prepare LAB, or wtl run CONFIG)");
-            return Ok(0);
-        }
-        println!("{:<24} {:<16} {:<9} {:<8} NOTE", "NAME", "FROM", "ID", "STATE");
-        for lab in &labs {
-            let state = home.state_dir.join(lab);
-            let zero = state.join("0-state.json");
-            if zero.is_file() {
-                let z: ZeroState = std::fs::read_to_string(&zero).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-                let st = if running(&state, &z.machines) { "running" } else { "off" };
-                println!("{:<24} {:<16} {:<9} {:<8}", lab, "-", zero_id_at(&zero), st);
-            }
-            for (name, f) in envs.iter().filter(|(_, f)| &f.lab == lab) {
-                let es = home.state_dir.join(name);
-                let z: ZeroState =
-                    std::fs::read_to_string(es.join("0-state.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-                let st = if running(&es, &z.machines) { "running" } else { "off" };
-                println!("{:<24} {:<16} {:<9} {:<8} {}", name, f.lab, f.id, st, f.note);
-            }
-        }
-        Ok(0)
-    })())
 }
 
 /// The id in a 0-state.json; one built by an older `wtl` gets one now, saved in the file.
@@ -651,12 +522,15 @@ impl MultiLab {
         opts: &RunOpts,
         target: Option<EnvTarget>,
     ) -> Result<MultiLab> {
-        let (show, updates, wait_override, timeout_override) = (opts.show, opts.updates, opts.wait, opts.timeout_min);
+        let (show, updates, wait_override, timeout_override) = (opts.show, opts.updates, opts.wait, opts.timeout);
         let home = Home::resolve()?;
-        let name = match &target {
+        let lab_name = match &target {
             Some((n, _)) => n.clone(),
             None => state_name(&home, lab_file, &lab),
         };
+        let name = lab_name.clone();
+        // the QEMU processes' name (`lab-<tag>-<machine>`): a throwaway test's are its own
+        let qemu_tag = opts.throwaway.as_ref().map(|(n, _, _)| n.clone()).unwrap_or_else(|| lab_name.clone());
         if !util::is_safe_name(&name) {
             bail!("bad lab name {:?} (from {}; set \"name\" in the lab file)", name, lab_file.display());
         }
@@ -674,11 +548,14 @@ impl MultiLab {
         };
 
         let oslist = assets::oslist(&home)?;
-        let state = home.state_dir.join(&name);
+        let (state, zero_dir) = match &opts.throwaway {
+            Some((_, s, z)) => (s.clone(), z.clone()),
+            None => (home.state_dir.join(&name), home.state_dir.join(&name)),
+        };
         std::fs::create_dir_all(&state).with_context(|| format!("cannot create {}", state.display()))?;
 
         let wait_s = wait_override.or_else(|| run.as_ref().map(|r| r.wait)).unwrap_or(60);
-        let timeout_min = timeout_override.or_else(|| run.as_ref().map(|r| r.timeout_min)).unwrap_or(120);
+        let timeout_s = timeout_override.or_else(|| run.as_ref().map(|r| (r.timeout_min.max(0) as u64).saturating_mul(60))).unwrap_or(7200);
         if wait_s <= 0 {
             bail!("--wait must be a positive integer");
         }
@@ -769,6 +646,16 @@ impl MultiLab {
                     let n = counter.entry(mname.clone()).or_insert(0);
                     *n += 1;
                     let vm = vms.iter_mut().find(|v| &v.name == mname).expect("resolve checked targets");
+                    // the 2003 / 2008 R2 guest scripts start only a file by its path
+                    if vm.os.is_vhd() && labdef::run_kind(&step.run) != labdef::RunKind::Path {
+                        bail!(
+                            "{}: run {:?} on {}: {} starts only a path with a drive (X:/setup.bat, C:/Windows/System32/ipconfig.exe; a cmd built-in via a .bat)",
+                            name,
+                            step.run,
+                            mname,
+                            vm.os.display
+                        );
+                    }
                     vm.steps.push((*n, step.clone()));
                 }
             }
@@ -781,14 +668,29 @@ impl MultiLab {
             }
         }
 
+        // how hints name the lab, as `--lab` finds it now: a "name" once it is built (a 0-state.json
+        // leads that name to the lab file), a lab file's name in labs/ (or a built-in lab), else
+        // the lab file's path
         let arg = match &target {
             Some((n, _)) => n.clone(),
-            None => named_lab(&home, lab_file).unwrap_or_else(|| util::canon(lab_file).to_string_lossy().into_owned()),
+            None => {
+                let canon = util::canon(lab_file);
+                let finds = |n: &str| {
+                    ops::lookup_name(&home, n).ok().flatten().is_some_and(|g| g.env.is_none() && util::canon(&g.lab_file) == canon)
+                };
+                match named_lab(&home, lab_file) {
+                    _ if lab.name.is_some() && finds(&lab_name) => lab_name.clone(),
+                    Some(n) => n,
+                    None => canon.to_string_lossy().into_owned(),
+                }
+            }
         };
         let now = Instant::now();
-        let limit = Duration::from_secs((timeout_min.max(0) as u64).saturating_mul(60));
+        let limit = Duration::from_secs(timeout_s);
         Ok(MultiLab {
-            zero_done: state.join("0-state.json"),
+            qemu_tag,
+            zero_done: zero_dir.join("0-state.json"),
+            zero_dir,
             env,
             vars,
             updates,
@@ -806,13 +708,15 @@ impl MultiLab {
             rename_from: IndexMap::new(),
             show,
             wait_s,
-            timeout_min,
+            timeout_s,
             state,
             deadline: now.checked_add(limit).unwrap_or(now + Duration::from_secs(100 * 365 * 86400)),
             vms,
             offsets: HashMap::new(),
             media: HashMap::new(),
             qmp_tcp,
+            throwaway: opts.throwaway.is_some(),
+            results: None,
         })
     }
 
@@ -820,7 +724,7 @@ impl MultiLab {
         self.state.join(f)
     }
     fn zero_disk(&self, vm: &str) -> PathBuf {
-        self.st(&format!("{}-0.qcow2", vm))
+        self.zero_dir.join(format!("{}-0.qcow2", vm))
     }
     fn run_disk(&self, vm: &str) -> PathBuf {
         self.st(&format!("{}.qcow2", vm))
@@ -861,15 +765,21 @@ impl MultiLab {
     fn read_pid(&self, vm: &str) -> Option<u32> {
         read_trim(&self.st(&format!("{}.pid", vm)))?.trim().parse().ok()
     }
+    /// The pid of `vm`'s QEMU while it runs: the pid file's process, alive and called
+    /// `lab-<tag>-<vm>` (a pid file left by a QEMU that died can name another program by now).
     fn vm_pid(&self, vm: &str) -> Option<u32> {
-        self.read_pid(vm).filter(|p| sys::pid_alive(*p))
+        self.read_pid(vm).filter(|p| self.is_ours(vm, *p))
+    }
+    /// Is PID (still) `vm`'s QEMU? Checked before every signal: the pid may have been reused.
+    fn is_ours(&self, vm: &str, pid: u32) -> bool {
+        sys::pid_alive(pid) && ops::is_qemu_named(pid, &format!("lab-{}-{}", self.qemu_tag, vm))
     }
 
     fn qmp_addr(&self, vm: &str) -> Addr {
         if let Some(a) = read_trim(&self.st(&format!("{}.qmp.addr", vm))).filter(|a| !a.is_empty()) {
             return Addr::parse(&a);
         }
-        Addr::Unix(sock_path(self.st(&format!("{}.qmp", vm)), &format!("lab-{}-{}", self.name, vm)))
+        Addr::Unix(sock_path(self.st(&format!("{}.qmp", vm)), &format!("lab-{}-{}", self.qemu_tag, vm)))
     }
 
     fn new_qmp_addr(&self, vm: &str) -> Result<Addr> {
@@ -910,7 +820,11 @@ impl MultiLab {
 
     fn interrupted(&self) -> anyhow::Error {
         eprintln!();
-        warn(&format!("interrupted; VMs may still be running (wtl status {} / wtl restore {})", self.arg, self.arg));
+        if self.throwaway {
+            warn(&format!("interrupted; the throwaway copy is stopped and deleted (lab {} is untouched)", self.name));
+        } else {
+            warn(&format!("interrupted; VMs may still be running (wtl status --lab {} / wtl stop --lab {})", self.arg, self.arg));
+        }
         Exit(2).into()
     }
     fn nap(&self, secs: f64) -> Result<()> {
@@ -926,6 +840,12 @@ impl MultiLab {
         } else {
             self.nap(secs)
         }
+    }
+    /// The command's limit is SECS from now on.
+    fn set_limit(&mut self, secs: u64) {
+        let now = Instant::now();
+        self.timeout_s = secs;
+        self.deadline = now.checked_add(Duration::from_secs(secs)).unwrap_or(now + Duration::from_secs(100 * 365 * 86400));
     }
     fn remaining(&self) -> f64 {
         self.deadline.saturating_duration_since(Instant::now()).as_secs_f64()
@@ -943,7 +863,7 @@ impl MultiLab {
                 continue;
             };
             if hard {
-                if !self.qmp_quit(vm) {
+                if !self.qmp_quit(vm) && self.is_ours(vm, pid) {
                     sys::terminate(pid);
                 }
             } else {
@@ -957,18 +877,18 @@ impl MultiLab {
             };
             let mut i = 0;
             let limit = 900 * self.slow(vm);
-            while sys::pid_alive(pid) && i < limit {
+            while self.is_ours(vm, pid) && i < limit {
                 if self.vm_status(vm) == "shutdown" {
                     break;
                 }
                 self.nap(0.2)?;
                 i += 1;
             }
-            if sys::pid_alive(pid) {
+            if self.is_ours(vm, pid) {
                 if i >= limit {
                     warn(&format!("{} did not power off in {} min, stopping it hard", vm, 3 * self.slow(vm)));
                 }
-                if !self.qmp_quit(vm) {
+                if !self.qmp_quit(vm) && self.is_ours(vm, pid) {
                     sys::kill_hard(pid);
                 }
                 self.nap(1.0)?;
@@ -989,13 +909,13 @@ impl MultiLab {
     }
 
     fn freeze_off(&self, vm: &str) -> Result<bool> {
-        let Some(pid) = self.read_pid(vm) else {
+        let Some(pid) = self.vm_pid(vm) else {
             return Ok(true);
         };
         self.qmp_cmd(vm, "system_powerdown");
         let mut i = 0;
         let (limit, again) = (1800 * self.slow(vm), 300 * self.slow(vm));
-        while sys::pid_alive(pid) && i < limit {
+        while self.is_ours(vm, pid) && i < limit {
             if self.vm_status(vm) == "shutdown" {
                 break;
             }
@@ -1005,17 +925,17 @@ impl MultiLab {
             self.nap(0.2)?;
             i += 1;
         }
-        if !sys::pid_alive(pid) {
+        if !self.is_ours(vm, pid) {
             return Ok(true);
         }
         if self.vm_status(vm) != "shutdown" && i >= limit {
             return Ok(false);
         }
-        if !self.qmp_quit(vm) {
+        if !self.qmp_quit(vm) && self.is_ours(vm, pid) {
             sys::terminate(pid);
         }
         let mut j = 0;
-        while sys::pid_alive(pid) && j < 50 {
+        while self.is_ours(vm, pid) && j < 50 {
             self.nap(0.2)?;
             j += 1;
         }
@@ -1033,11 +953,11 @@ impl MultiLab {
         let z: ZeroState = std::fs::read_to_string(&self.zero_done).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         if !z.guest.iter().any(|f| f == "step-env") {
             let fix = match &self.envf {
-                Some(f) => format!("wtl rebuild {}, then wtl rebuild {}, fixes it", f.lab, self.name),
-                None => format!("wtl rebuild {} fixes it", self.arg),
+                Some(f) => format!("wtl rebuild --lab {} --delete-copies, then a new wtl copy-thin, fixes it", f.lab),
+                None => format!("wtl rebuild --lab {} fixes it", self.arg),
             };
             warn(&format!(
-                "{}'s 0 state was built before step variables: steps run as \"system\" or another user will not see the run's vars or WTL_ENVIRONMENT, WTL_MACHINE... as environment variables (${{...}} in the config still works); {}",
+                "{}'s saved state was built before step variables: steps run as \"system\" or another user will not see the run's vars or WTL_ENVIRONMENT, WTL_MACHINE... as environment variables (${{...}} in the config still works); {}",
                 self.what(),
                 fix
             ));
@@ -1050,207 +970,28 @@ impl MultiLab {
         zero_id_at(&self.zero_done)
     }
 
-    /// Make a new environment from this lab's (or this environment's) 0 state, which must
-    /// exist: its own state folder with thin overlays on those 0-state disks, a random id, its own
-    /// LAN port, and the computer names it inherits plus `renames` (`--rename` items; renamed by
-    /// [`spawn`] right after). A copy of an environment is one level deep only, and renames come
-    /// from a lab.
-    fn spawn_env(&self, name: Option<&str>, note: &str, renames: &[String]) -> Result<EnvTarget> {
-        let home = &self.env.home;
-        if let Some(pf) = &self.envf {
-            if pf.parent() != pf.lab {
-                bail!("{} is a copy of {} already; copy that one (or the lab {}) instead", self.name, pf.parent(), pf.lab);
-            }
-            if !renames.is_empty() {
-                bail!("--rename makes new names from a lab: wtl up {} --new --rename ...", pf.lab);
-            }
-        }
-        let free = |n: &str| -> Result<bool> { Ok(!home.state_dir.join(n).exists() && assets::lab_file(home, n)?.is_none()) };
-        let env_name = match name {
-            Some(n) => {
-                let e = format!("{}-{}", self.name, n);
-                if !util::is_safe_name(n) || !util::is_safe_name(&e) {
-                    bail!("--name {:?} must be A-Z a-z 0-9 . _ -", n);
-                }
-                if !free(&e)? {
-                    bail!("{} already exists (wtl list; wtl rm {} first, or pick another --name)", e, e);
-                }
-                e
-            }
-            None => {
-                let mut pick = None;
-                for _ in 0..50 {
-                    let e = format!("{}-{}", self.name, envs::random_suffix());
-                    if free(&e)? {
-                        pick = Some(e);
-                        break;
-                    }
-                }
-                pick.ok_or_else(|| anyhow!("no free environment name for {}", self.name))?
-            }
-        };
-        // the names first: a bad --rename must fail before anything is made
-        let current: Vec<(String, String)> = self.vms.iter().map(|v| (v.name.clone(), v.hostname.clone())).collect();
-        let suffix = env_name.strip_prefix(&format!("{}-", self.name)).unwrap_or(&env_name);
-        let renamed = envs::plan_renames(&self.name, &current, suffix, renames)?;
-        if !renames.is_empty() && renamed.is_empty() {
-            bail!("--rename {}: nothing to rename (every name is already the machine's)", renames.join(","));
-        }
-        let state = home.state_dir.join(&env_name);
-        std::fs::create_dir_all(&state).with_context(|| format!("cannot create {}", state.display()))?;
-        let made = (|| {
-            let (zero_id, frozen) = self.fill_env(&state)?;
-            let lan_port = match &self.lab.network {
-                Some(_) => Some(envs::pick_lan_port(home, &lab_ports(home))?),
-                None => None,
-            };
-            let mut hostnames = self.envf.as_ref().map(|pf| pf.hostnames.clone()).unwrap_or_default();
-            hostnames.extend(renamed.clone());
-            let f = EnvFile {
-                lab: self.envf.as_ref().map(|pf| pf.lab.clone()).unwrap_or_else(|| self.name.clone()),
-                lab_file: util::canon(&self.lab_file),
-                id: envs::random_hex(8),
-                note: note.to_string(),
-                created_at: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
-                zero_id,
-                frozen,
-                lan_port,
-                parent: self.name.clone(),
-                hostnames,
-                rename_state: (!renamed.is_empty()).then(|| "pending".to_string()),
-                renamed,
-            };
-            envs::save(&state, &f)?;
-            self.write_env_zero(&state, &env_name, &f.id, f.rename_state.is_some())?;
-            Ok::<_, anyhow::Error>(f)
-        })();
-        match made {
-            Ok(f) => {
-                let what = if self.envf.is_some() { "environment" } else { "lab" };
-                ok(&format!("environment {} (id {}) made from {} {}'s 0 state", env_name, f.id, what, self.name));
-                Ok((env_name, f))
-            }
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&state);
-                Err(e)
-            }
-        }
-    }
-
-    /// Point an environment's state folder at this lab's current 0 state: hard-link the lab's
-    /// 0-state disks into `frozen/<0-state id>/` (once per 0 state), make the environment's
-    /// 0-state disks thin overlays on those, and copy each UEFI machine's variables (its boot
-    /// entries). Returns the 0 state's id and the frozen folder.
-    fn fill_env(&self, env_state: &Path) -> Result<(String, PathBuf)> {
-        if !self.zero_done.is_file() {
-            bail!("lab {} has no 0 state (wtl prepare {})", self.name, self.arg);
-        }
-        let zero_id = self.zero_id();
-        let frozen = self.state.join("frozen").join(&zero_id);
-        std::fs::create_dir_all(&frozen).with_context(|| format!("cannot create {}", frozen.display()))?;
-        let frozen = util::canon(&frozen);
-        for vm in self.vm_names() {
-            let link = frozen.join(format!("{}-0.qcow2", vm));
-            if !link.is_file() {
-                std::fs::hard_link(self.zero_disk(&vm), &link)
-                    .with_context(|| format!("cannot link {} to {}", self.zero_disk(&vm).display(), link.display()))?;
-            }
-            let disk = env_state.join(format!("{}-0.qcow2", vm));
-            let _ = std::fs::remove_file(&disk);
-            self.qemu_img_create(&link, &disk)?;
-            for fw in ["OVMF_VARS", "AAVMF_VARS"] {
-                let src = self.st(&format!("{}-{}.fd", vm, fw));
-                if src.is_file() {
-                    let dst = env_state.join(format!("{}-{}.fd", vm, fw));
-                    std::fs::copy(&src, &dst).with_context(|| format!("cannot copy {} to {}", src.display(), dst.display()))?;
-                }
-            }
-        }
-        Ok((zero_id, frozen))
-    }
-
-    /// An environment's own 0-state.json: the lab's (when built, which machines, what its guest
-    /// scripts can do) with the environment's name and id.
-    /// With `pending` (its machines are still to be renamed) it is written as
-    /// `0-state.json.pending`, made the 0-state.json once the rename is done.
-    fn write_env_zero(&self, env_state: &Path, env_name: &str, id: &str, pending: bool) -> Result<()> {
-        let z: ZeroState = std::fs::read_to_string(&self.zero_done).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        let ez = ZeroState { lab: env_name.to_string(), built_at: z.built_at, machines: z.machines, guest: z.guest, id: id.to_string() };
-        let _ = std::fs::remove_file(env_state.join("0-state.json"));
-        let _ = std::fs::remove_file(env_state.join("0-state.json.pending"));
-        write_file(&env_state.join(if pending { "0-state.json.pending" } else { "0-state.json" }), pyjson::dumps(&ez))
-    }
-
-    /// `wtl rebuild ENV`: this environment fresh again from its parent's current 0 state (the
-    /// lab's, or the environment it is a copy of), keeping its name, id, note and LAN port, and
-    /// doing its own renames again.
-    fn refresh_env(&mut self) -> Result<()> {
-        let Some(mut f) = self.envf.clone() else { bail!("not an environment") };
-        self.restore()?;
-        let parent = match open_env(&self.env.home, f.parent())? {
-            Some((lf, l, t)) => MultiLab::new("prepare", &lf, None, None, l, &RunOpts::default(), Some(t))?,
-            None => {
-                let lab = load_lab(&f.lab_file)?;
-                MultiLab::new("prepare", &f.lab_file, None, None, lab, &RunOpts::default(), None)?
-            }
-        };
-        let (zero_id, frozen) = parent.fill_env(&self.state)?;
-        f.zero_id = zero_id;
-        f.frozen = frozen;
-        f.hostnames = parent.envf.as_ref().map(|pf| pf.hostnames.clone()).unwrap_or_default();
-        f.hostnames.extend(f.renamed.clone());
-        f.rename_state = (!f.renamed.is_empty()).then(|| "pending".to_string());
-        envs::save(&self.state, &f)?;
-        parent.write_env_zero(&self.state, &self.name, &f.id, f.rename_state.is_some())?;
-        envs::gc_frozen(&self.env.home, &parent.state);
-        self.envf = Some(f.clone());
-        if !f.renamed.is_empty() {
-            self.rename_and_save()?;
-        }
-        let built =
-            std::fs::read_to_string(&self.zero_done).ok().and_then(|t| serde_json::from_str::<ZeroState>(&t).ok()).unwrap_or_default();
-        ok(&format!("environment {} is fresh again from {}'s 0 state (built {})", self.name, f.parent(), built.built_at));
-        Ok(())
-    }
-
-    /// Rename this environment's machines ([`rename_machines`](Self::rename_machines)) and
-    /// record the outcome: "done" makes the pending 0-state.json its 0 state; "failed" leaves it
-    /// usable only for `wtl rebuild` / `wtl rm`.
-    fn rename_and_save(&mut self) -> Result<()> {
-        let r = self.rename_machines();
-        let Some(mut f) = self.envf.clone() else { bail!("not an environment") };
-        f.rename_state = Some(if r.is_ok() { "done" } else { "failed" }.to_string());
-        envs::save(&self.state, &f)?;
-        self.envf = Some(f);
-        match r {
-            Ok(()) => {
-                std::fs::rename(self.st("0-state.json.pending"), &self.zero_done).context("saving the renamed 0 state")?;
-                Ok(())
-            }
-            Err(e) => {
-                // the reason is printed already (or follows); say what to do with the environment
-                err(&format!(
-                    "renaming the machines of environment {} failed (its VMs keep running to look at; wtl rebuild {} tries again, wtl rm {} deletes it)",
-                    self.name, self.name, self.name
-                ));
-                Err(e)
-            }
-        }
-    }
-
-    /// The boot that renames this environment's machines (`renamed` in its env.json), written
-    /// straight into its 0-state disks, like a build. In tiers, each finished before the next
+    /// The boot that renames a new copy's machines (`renamed` in its env.json), on its
+    /// unsaved changes (saved by the caller once it worked). In tiers, each finished before the next
     /// boots: the DC (members can only rename through a DC that has its new name), then the CA
     /// hosts (members get their certificates from the CA under its new name), then the rest. A
     /// machine with a rename block reports LAB_RENAMED; the DC then waits until the renamed
     /// members registered their new names and deletes their old DNS records (LAB_DNS_CLEAN).
-    /// Then every machine is frozen, as after a build.
+    /// Then every machine shuts down cleanly.
     fn rename_machines(&mut self) -> Result<()> {
-        let Some(f) = self.envf.clone() else { bail!("not an environment") };
-        self.rename_from =
-            f.renamed.keys().map(|k| (k.clone(), self.lab.machine(k).map(|m| m.hostname.clone()).unwrap_or_else(|| k.clone()))).collect();
+        let Some(f) = self.envf.clone() else { bail!("not a copy") };
+        let from = f.rename_from.clone().unwrap_or_default();
+        self.rename_from = f
+            .renamed
+            .keys()
+            .map(|k| {
+                (
+                    k.clone(),
+                    from.get(k).cloned().unwrap_or_else(|| self.lab.machine(k).map(|m| m.hostname.clone()).unwrap_or_else(|| k.clone())),
+                )
+            })
+            .collect();
         let plan: Vec<String> = f.renamed.iter().map(|(k, n)| format!("{} -> {}", self.rename_from[k], n)).collect();
-        log(&format!("=== renaming the machines of environment {}: {} ===", self.name, plan.join(", ")));
+        log(&format!("=== renaming the machines of lab {}: {} ===", self.name, plan.join(", ")));
         for (k, _) in &f.renamed {
             if self.vm(k).ad_cs.is_some() {
                 log(&format!(
@@ -1267,7 +1008,13 @@ impl MultiLab {
     }
 
     fn rename_boot(&mut self) -> Result<()> {
-        self.restore()?;
+        for vm in self.vm_names() {
+            if !self.run_disk(&vm).is_file() {
+                self.qemu_img_create(&self.zero_disk(&vm), &self.run_disk(&vm))?;
+            }
+            let _ = std::fs::remove_file(self.clean_marker(&vm));
+        }
+        self.clear_discs(&self.vm_names());
         self.offsets.clear();
         let names = self.vm_names();
         let tier = |l: &MultiLab, n: &str| match (l.vm(n).role, l.vm(n).ad_cs.is_some()) {
@@ -1309,13 +1056,16 @@ impl MultiLab {
             }
         }
         self.freeze_lab()?;
-        ok(&format!("environment {}: machines renamed and saved", self.name));
+        for vm in self.vm_names() {
+            write_file(&self.clean_marker(&vm), b"")?;
+        }
+        ok(&format!("lab {}: machines renamed", self.name));
         Ok(())
     }
 
-    /// "lab school" or "environment school-k7q3", for messages.
+    /// "lab school", for messages.
     fn what(&self) -> String {
-        format!("{} {}", if self.envf.is_some() { "environment" } else { "lab" }, self.name)
+        format!("lab {}", self.name)
     }
 
     /// Who this lab or environment is, for the machines inside it and for the results.
@@ -1324,69 +1074,6 @@ impl MultiLab {
         match &self.envf {
             Some(e) => Instance { lab: e.lab.clone(), environment: self.name.clone(), id: e.id.clone(), hostnames },
             None => Instance { lab: self.name.clone(), environment: self.name.clone(), id: self.zero_id(), hostnames },
-        }
-    }
-
-    fn status(&self) {
-        let inst = self.instance();
-        match &self.envf {
-            Some(f) => {
-                println!(
-                    "environment {} (id {}) of lab {} ({}): {}, {} machines",
-                    self.name,
-                    f.id,
-                    f.lab,
-                    self.lab_file.display(),
-                    self.mode_text(),
-                    self.vms.len()
-                );
-                if !f.note.is_empty() {
-                    println!("  note: {}", f.note);
-                }
-                println!("  made {}{}", f.created_at, f.lan_port.map(|p| format!(", lab LAN port {}", p)).unwrap_or_default());
-                if f.parent() != f.lab {
-                    println!("  a copy of environment {}", f.parent());
-                }
-                if let Some(st) = &f.rename_state {
-                    let r: Vec<String> = f.renamed.iter().map(|(k, n)| format!("{} -> {}", k, n)).collect();
-                    println!("  renamed ({}): {}", st, r.join(", "));
-                }
-            }
-            None => {
-                let id = if inst.id.is_empty() { String::new() } else { format!(" (id {})", inst.id) };
-                println!("lab {}{} ({}): {}, {} machines", self.name, id, self.lab_file.display(), self.mode_text(), self.vms.len());
-            }
-        }
-        if self.zero_done.is_file() {
-            let z: ZeroState =
-                std::fs::read_to_string(&self.zero_done).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-            println!("  0 state: ready ({})", z.built_at);
-        } else {
-            println!("  0 state: not built yet (wtl prepare {}, or just wtl run ...)", self.arg);
-        }
-        for v in self.vms.iter().filter(|v| self.only.as_ref().is_none_or(|m| m.eq_ignore_ascii_case(&v.name))) {
-            let role = match (v.role, self.lab.is_ad()) {
-                (Role::Dc, _) => "dc",
-                (Role::Member, true) => "member",
-                (Role::Member, false) => "single",
-            };
-            let pid = match self.vm_pid(&v.name) {
-                Some(p) => format!("running (pid {}) {}", p, read_trim(&self.st(&format!("{}.vnc", v.name))).unwrap_or_default()),
-                None => "off".into(),
-            };
-            let ip = if v.ip.is_empty() { "-" } else { v.ip.as_str() };
-            let host = if v.hostname != v.name { format!("  hostname {}", v.hostname) } else { String::new() };
-            println!("  {:<15} {:<6} {:<7} {} {}{}", v.name, role, v.os.key, ip, pid, host);
-        }
-        if let Some(last) = self.last_run() {
-            println!("  last run: {}", last.display());
-        }
-        if self.envf.is_none() {
-            let envs = envs::of_lab(&self.env.home, &self.name);
-            if !envs.is_empty() {
-                let names: Vec<String> = envs.iter().map(|(n, f)| format!("{} ({})", n, f.id)).collect();
-                println!("  environments: {}", names.join(", "));
-            }
         }
     }
 
@@ -1411,60 +1098,6 @@ impl MultiLab {
         if !made {
             let _ = std::fs::write(&p, format!("{}\n", rel));
         }
-    }
-
-    fn dispatch(&mut self) -> Result<i32> {
-        if let Some(f) = &self.envf {
-            if !f.usable() && !matches!(self.cmd, "status" | "rebuild" | "restore" | "stop") {
-                bail!(
-                    "environment {}'s rename {} (wtl rebuild {} renames it again, wtl rm {} deletes it)",
-                    self.name,
-                    if f.rename_state.as_deref() == Some("failed") { "failed" } else { "did not finish" },
-                    self.name,
-                    self.name
-                );
-            }
-        }
-        match self.cmd {
-            "stop" => {
-                self.stop_vms(false)?;
-                ok(&format!("{} is off", self.what()));
-                return Ok(0);
-            }
-            "restore" => {
-                self.restore()?;
-                ok(&format!("{} is back at its 0 state (VMs off; next run/up starts clean)", self.what()));
-                return Ok(0);
-            }
-            "status" => {
-                self.status();
-                return Ok(0);
-            }
-            "rebuild" if self.envf.is_some() => {
-                self.refresh_env()?;
-                return Ok(0);
-            }
-            "rebuild" => {
-                self.restore()?;
-                for vm in self.vm_names() {
-                    let _ = std::fs::remove_file(self.zero_disk(&vm));
-                }
-                let _ = std::fs::remove_file(&self.zero_done);
-                // the environments' frozen copies of this 0 state stay (hard links), the rest go
-                envs::gc_frozen(&self.env.home, &self.state);
-                let kept = envs::of_lab(&self.env.home, &self.name).len();
-                let also =
-                    if kept > 0 { format!("; its {} environment(s) keep the 0 state they were made from", kept) } else { String::new() };
-                ok(&format!("lab {}: 0 state deleted; the next run builds a new domain (Windows installs kept){}", self.name, also));
-                return Ok(0);
-            }
-            _ => {}
-        }
-        let mut arches: Vec<Arch> = self.vms.iter().map(|v| v.arch()).collect();
-        arches.dedup();
-        self.env.check_tools(&arches)?;
-        sys::install_interrupt_handler();
-        self.run_lab()
     }
 
     // ---------------------------------------------------------------- discs
@@ -1595,12 +1228,12 @@ impl MultiLab {
         let rename = self.rename_block(vm);
         // the run block: a real run's steps and drives; `up CONFIG` only mounts the drives (never
         // during the build)
-        let run = if !anonymous && (self.cmd == "run" || self.cmd == "up") && vm.has_steps() {
+        let run = if !anonymous && matches!(self.cmd, "test" | "start") && (vm.has_steps() || !vm.mounts.is_empty()) {
             let mounts = vm.mounts.iter().map(|(l, h)| LabMount { host: h, letter: l }).collect();
             let steps = vm
                 .steps
                 .iter()
-                .filter(|_| self.cmd == "run")
+                .filter(|_| self.cmd == "test")
                 .map(|(n, s)| {
                     let (as_, user, password) = self.step_identity(vm, s);
                     LabStep {
@@ -1617,7 +1250,7 @@ impl MultiLab {
                 .collect();
             let mut env: IndexMap<String, String> = self.run_vars.iter().map(|v| (v.name.clone(), v.value.clone())).collect();
             env.extend(self.instance_env(vm));
-            Some(LabRun { mounts, steps, wait: self.wait_s, env })
+            Some(LabRun { id: &self.run_id, mounts, steps, wait: self.wait_s, env })
         } else {
             None
         };
@@ -1750,25 +1383,57 @@ impl MultiLab {
         }
     }
 
+    /// The UEFI variables file kind of a machine: `OVMF_VARS` (x64 UEFI), `AAVMF_VARS`
+    /// (arm64), None (x64 BIOS).
+    fn fw_kind(&self, vm: &Vm) -> Option<&'static str> {
+        match vm.arch() {
+            Arch::X64 if vm.os.firmware != "uefi" => None,
+            Arch::X64 => Some("OVMF_VARS"),
+            Arch::Arm64 => Some("AAVMF_VARS"),
+        }
+    }
+
+    /// A machine's current UEFI variables (what QEMU gets): `<vm>-OVMF_VARS.fd`.
+    fn cur_vars(&self, vm: &str) -> Option<PathBuf> {
+        self.fw_kind(self.vm(vm)).map(|k| self.st(&format!("{}-{}.fd", vm, k)))
+    }
+
+    /// A machine's saved UEFI variables, part of its saved state: `<vm>-0-OVMF_VARS.fd`.
+    fn saved_vars(&self, vm: &str) -> Option<PathBuf> {
+        self.fw_kind(self.vm(vm)).map(|k| self.zero_dir.join(format!("{}-0-{}.fd", vm, k)))
+    }
+
+    /// The current UEFI variables a machine boots with, made when missing: from the saved
+    /// ones; during a build from the base image's (the install registered the Windows Boot
+    /// Manager there), else the firmware's template.
     fn uefi_vars(&self, vm: &Vm) -> Result<Option<PathBuf>> {
-        if vm.os.firmware != "uefi" && vm.arch() == Arch::X64 {
-            return Ok(None);
+        let (Some(cur), Some(saved)) = (self.cur_vars(&vm.name), self.saved_vars(&vm.name)) else { return Ok(None) };
+        if cur.is_file() {
+            return Ok(Some(cur));
         }
-        let (name, tmpl, var) = match vm.arch() {
-            Arch::X64 => ("OVMF_VARS", &self.env.ovmf_vars, "WTL_OVMF_VARS"),
-            Arch::Arm64 => ("AAVMF_VARS", &self.env.aavmf_vars, "WTL_AAVMF_VARS"),
+        if saved.is_file() {
+            std::fs::copy(&saved, &cur).with_context(|| format!("cannot copy {} to {}", saved.display(), cur.display()))?;
+            return Ok(Some(cur));
+        }
+        if self.zero_done.is_file() {
+            bail!(
+                "{}: {}'s saved UEFI variables ({}) are missing (wtl rebuild --lab {} builds it again)",
+                self.what(),
+                vm.name,
+                saved.display(),
+                self.arg
+            );
+        }
+        let (tmpl, var) = match vm.arch() {
+            Arch::X64 => (&self.env.ovmf_vars, "WTL_OVMF_VARS"),
+            Arch::Arm64 => (&self.env.aavmf_vars, "WTL_AAVMF_VARS"),
         };
-        let vars = self.st(&format!("{}-{}.fd", vm.name, name));
-        if !vars.is_file() {
-            // the UEFI variables (boot order) live in the base image's copy: the install
-            // registered the Windows Boot Manager there
-            let base = self.base_image(vm).with_extension("vars.fd");
-            let src = if base.is_file() { &base } else { tmpl };
-            std::fs::copy(src, &vars).with_context(|| {
-                format!("cannot copy the UEFI vars template {} (install QEMU's UEFI firmware or set {})", src.display(), var)
-            })?;
-        }
-        Ok(Some(vars))
+        let base = self.base_image(vm).with_extension("vars.fd");
+        let src = if base.is_file() { &base } else { tmpl };
+        std::fs::copy(src, &cur).with_context(|| {
+            format!("cannot copy the UEFI vars template {} (install QEMU's UEFI firmware or set {})", src.display(), var)
+        })?;
+        Ok(Some(cur))
     }
 
     // ---------------------------------------------------------------- boot
@@ -1802,7 +1467,7 @@ impl MultiLab {
             );
         }
         let mut o = Opts {
-            name: format!("lab-{}-{}", self.name, vm.name),
+            name: format!("lab-{}-{}", self.qemu_tag, vm.name),
             mem: vm.mem.clone(),
             cpus: Some(vm.cpus.clone()),
             disk,
@@ -1855,15 +1520,15 @@ impl MultiLab {
     /// still running is stopped first.
     fn restart_vm(&self, name: &str) -> Result<()> {
         if let Some(pid) = self.vm_pid(name) {
-            if !self.qmp_quit(name) {
+            if !self.qmp_quit(name) && self.is_ours(name, pid) {
                 sys::terminate(pid);
             }
             let mut i = 0;
-            while sys::pid_alive(pid) && i < 50 {
+            while self.is_ours(name, pid) && i < 50 {
                 self.nap(0.2)?;
                 i += 1;
             }
-            if sys::pid_alive(pid) {
+            if self.is_ours(name, pid) {
                 sys::kill_hard(pid);
             }
         }
@@ -1900,13 +1565,15 @@ impl MultiLab {
     fn boot_vm(&mut self, name: &str, build: bool, first: bool) -> Result<()> {
         let vm_idx = self.vms.iter().position(|v| v.name == name).expect("known vm");
         let cd = self.st(&format!("{}.iso", name));
-        let disk = if build || self.renaming { self.zero_disk(name) } else { self.run_disk(name) };
+        let disk = if build { self.zero_disk(name) } else { self.run_disk(name) };
         let mut cds = vec![cd.clone()];
-        // mount discs: a real run's, and `up CONFIG`'s (for wtl exec)
-        let live = !build && !self.renaming && (self.cmd == "run" || self.cmd == "up");
-        if live {
+        // mount discs (wtl start, wtl test) and the exec drive (also while renaming)
+        let live = !build && (self.renaming || matches!(self.cmd, "test" | "start"));
+        if live && !self.renaming {
             cds.extend(self.make_mount_isos(&self.vms[vm_idx])?);
         }
+        let info = ops::BootInfo { mounts: self.vms[vm_idx].mounts.clone(), show: self.show };
+        write_file(&self.boot_info_file(name), serde_json::to_string(&info)?)?;
         // the exec drive, last (wtl exec)
         let exec = live && self.exec_drive_fits(&self.vms[vm_idx], cds.len() + 1);
         let _ = std::fs::remove_file(self.st(&exec::state_file(name)));
@@ -1932,7 +1599,7 @@ impl MultiLab {
         for vm in &order {
             log(&format!("shutting {} down cleanly", vm));
             if !self.freeze_off(vm)? {
-                bail!("{} did not power off; 0 state not saved (wtl rebuild {}, then retry)", vm, self.arg);
+                bail!("{} did not power off; the saved state was not written (wtl rebuild --lab {} tries again)", vm, self.arg);
             }
             let _ = std::fs::remove_file(self.st(&format!("{}.pid", vm)));
             let _ = std::fs::remove_file(self.st(&format!("{}.iso", vm)));
@@ -1995,12 +1662,36 @@ impl MultiLab {
     fn fail(&self, vm: &str, o: Outcome, label: &str) -> anyhow::Error {
         match &o {
             Outcome::Fail(line) => err(&format!("{}: {} reported: {}", label, vm, line)),
-            Outcome::Timeout => err(&format!("{}: timeout (--timeout-min {})", label, self.timeout_min)),
+            Outcome::Timeout => {
+                err(&format!("{}: timeout (--timeout {})", label, util::format_duration(Duration::from_secs(self.timeout_s))))
+            }
             Outcome::Exited => {
                 err(&format!("{}: the {} VM exited", label, vm));
                 indent_file(&self.st(&format!("{}.qemu.log", vm)));
             }
             _ => err(&format!("{}: serial wait error", label)),
+        }
+        let serial = self.st(&format!("{}.serial.log", vm));
+        if self.throwaway {
+            // the throwaway's folder goes when the test ends: its logs and the screenshot are
+            // kept in the results, and nothing is left to stop or reset (the lab it ran on is
+            // untouched)
+            let kept = self.results.as_ref().map(|r| r.join(vm));
+            if let Some(d) = &kept {
+                let _ = std::fs::create_dir_all(d);
+                let _ = std::fs::copy(&serial, d.join("serial.log"));
+                let _ = std::fs::copy(self.st(&format!("{}.qemu.log", vm)), d.join("qemu.log"));
+                if self.vm_pid(vm).is_some() && self.screendump(vm, &d.join("fail.png")) {
+                    log(&format!("screenshot: {}", d.join("fail.png").display()));
+                }
+            }
+            log(&format!(
+                "{}the throwaway copy is stopped and deleted; lab {} is untouched",
+                kept.map(|d| format!("logs: {} (guest: C:\\WTL\\agent.log, deleted with the copy); ", d.join("serial.log").display()))
+                    .unwrap_or_default(),
+                self.name
+            ));
+            return Exit(if o == Outcome::Timeout { 3 } else { 2 }).into();
         }
         if self.vm_pid(vm).is_some() {
             let png = self.st(&format!("{}-fail.png", vm));
@@ -2008,11 +1699,13 @@ impl MultiLab {
                 log(&format!("screenshot: {}", png.display()));
             }
         }
-        log(&format!(
-            "logs: {} (guest: C:\\WTL\\agent.log); the VMs keep running - wtl restore {}",
-            self.st(&format!("{}.serial.log", vm)).display(),
-            self.arg
-        ));
+        // a failed build: reset needs a built lab, so name what works on one that is not
+        let next = if self.zero_done.is_file() {
+            format!("wtl stop --lab {} (--kill), wtl reset --lab {}", self.arg, self.arg)
+        } else {
+            format!("wtl stop --lab {} --kill ends them, wtl build --lab {} starts the build over", self.arg, self.arg)
+        };
+        log(&format!("logs: {} (guest: C:\\WTL\\agent.log); the VMs keep running - {}", serial.display(), next));
         Exit(if o == Outcome::Timeout { 3 } else { 2 }).into()
     }
 
@@ -2036,26 +1729,41 @@ impl MultiLab {
 
     // ---------------------------------------------------------------- 0 state
 
+    /// `<vm>.clean`: the machine's last stop was clean (wtl saw Windows power off).
+    fn clean_marker(&self, vm: &str) -> PathBuf {
+        self.st(&format!("{}.clean", vm))
+    }
+
+    /// Build the lab's saved state from its lab file (`wtl build`): install the missing base
+    /// images, boot every machine on a new `<vm>-0.qcow2`, create the domain, join the members,
+    /// shut everything down cleanly and keep each machine's UEFI variables as its saved ones.
+    /// Nothing to do when it is built.
     fn prepare(&mut self) -> Result<()> {
         if self.zero_done.is_file() {
             return Ok(());
         }
         if self.envf.is_some() {
-            bail!(
-                "environment {} has no 0 state (its rename did not finish): wtl rebuild {} makes it again, wtl rm {} deletes it",
-                self.name,
-                self.name,
-                self.name
-            );
+            bail!("{} is a thin copy without a saved state (its rename did not finish): wtl delete --lab {}", self.name, self.name);
         }
-        log(&format!("=== building the 0 state of lab {} ({}; {} machines, once) ===", self.name, self.mode_text(), self.vms.len()));
+        log(&format!("=== building lab {} ({}; {} machines, once) ===", self.name, self.mode_text(), self.vms.len()));
         self.restore()?;
-        self.build_bases()?;
+        // what an unfinished build left behind goes: the disks and variables start fresh
         for vm in self.vm_names() {
-            // the frozen 0-state disk is an overlay on the (read-only) base image; the build
-            // boots it directly so the domain/join is baked into the 0 state
-            let base = self.base_image(self.vm(&vm));
             let _ = std::fs::remove_file(self.zero_disk(&vm));
+            for f in [self.cur_vars(&vm), self.saved_vars(&vm)].into_iter().flatten() {
+                let _ = std::fs::remove_file(f);
+            }
+            let _ = std::fs::remove_file(self.clean_marker(&vm));
+        }
+        self.build_bases()?;
+        // the base images stay as they are while the lab's disks are made on them
+        let _images = self.lock_base_images()?;
+        // --timeout counts from when the base images exist
+        self.set_limit(self.timeout_s);
+        for vm in self.vm_names() {
+            // the saved disk is an overlay on the (read-only) base image; the build boots it
+            // directly so the domain/join is part of the saved state
+            let base = self.base_image(self.vm(&vm));
             self.qemu_img_create(&base, &self.zero_disk(&vm))?;
         }
         self.boot_lab(true)?;
@@ -2079,24 +1787,41 @@ impl MultiLab {
             self.wait_ev(m, "LAB_IDLE", "LAB_FAIL,ERROR", m)?;
         }
         self.freeze_lab()?;
+        self.keep_vars_as_saved()?;
         let done = ZeroState {
             lab: self.name.clone(),
             built_at: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
             machines: self.vm_names(),
             guest: GUEST_FEATURES.iter().map(|f| f.to_string()).collect(),
             id: envs::random_hex(8),
+            lab_file: util::canon(&self.lab_file).to_string_lossy().into_owned(),
+            note: String::new(),
         };
         write_file(&self.zero_done, pyjson::dumps(&done))?;
-        ok(&format!("0 state saved for lab {} ({} machines)", self.name, self.vms.len()));
+        ok(&format!("lab {} is built ({} machines)", self.name, self.vms.len()));
         Ok(())
     }
 
-    // ---------------------------------------------------------------- run / up
+    /// After every machine shut down cleanly on its saved disk (a build, a rename): its
+    /// current UEFI variables become its saved ones, and it is marked clean.
+    fn keep_vars_as_saved(&self) -> Result<()> {
+        for vm in self.vm_names() {
+            if let (Some(cur), Some(saved)) = (self.cur_vars(&vm), self.saved_vars(&vm)) {
+                if cur.is_file() {
+                    crate::layers::copy_file(&cur, &saved)?;
+                }
+            }
+            write_file(&self.clean_marker(&vm), b"")?;
+        }
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- start / test
 
     fn summary(&self) {
         eprintln!();
         match &self.envf {
-            Some(f) => eprintln!("  environment {} (id {}) of lab {}: {}", self.name, f.id, f.lab, self.mode_text()),
+            Some(f) => eprintln!("  lab {} (a thin copy of {}): {}", self.name, f.lab, self.mode_text()),
             None => eprintln!("  lab {}: {}", self.name, self.mode_text()),
         }
         for v in &self.vms {
@@ -2121,60 +1846,65 @@ impl MultiLab {
                 who
             );
         }
-        eprintln!("  back to the 0 state: wtl restore {}      another run: wtl run CONFIG", self.arg);
     }
 
-    fn run_lab(&mut self) -> Result<i32> {
-        let run_id = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-        self.prepare()?;
-        if self.cmd == "prepare" {
-            return Ok(0);
-        }
-        if self.cmd == "run" {
-            self.run_id = format!("{}-{}", run_id, self.instance().id);
-        }
-        let res = self.state.join("runs").join(&run_id);
-        if self.cmd == "run" {
-            std::fs::create_dir_all(&res).with_context(|| format!("cannot create {}", res.display()))?;
-            self.set_last_run(&format!("runs/{}", run_id));
-        }
-        self.restore()?;
-        for vm in self.vm_names() {
-            self.qemu_img_create(&self.zero_disk(&vm), &self.run_disk(&vm))?;
-        }
-        // clear old mount discs
-        if let Ok(rd) = std::fs::read_dir(&self.state) {
-            for e in rd.flatten() {
-                let n = e.file_name().to_string_lossy().into_owned();
-                if (n.starts_with("mount-") || n.contains(".exec")) && (n.ends_with(".iso") || n.ends_with(".exec.json")) {
-                    let _ = std::fs::remove_file(e.path());
-                }
+    /// Delete the mount and exec discs of these machines (a boot makes new ones).
+    fn clear_discs(&self, names: &[String]) {
+        let Ok(rd) = std::fs::read_dir(&self.state) else { return };
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            let disc = n.ends_with(".iso") || n.ends_with(".exec.json");
+            if disc && names.iter().any(|vm| n.starts_with(&format!("mount-{}-", vm)) || n.starts_with(&format!("{}.exec", vm))) {
+                let _ = std::fs::remove_file(e.path());
             }
         }
-        log(&format!("{}: booting {} machines from the 0 state", self.what(), self.vms.len()));
-        self.boot_lab(false)?;
-        if let Some(dc) = self.dc_name() {
+    }
+
+    /// Boot the machines NAMES (the DC first) on their overlays, made on the saved disks when
+    /// missing, and wait until each is ready: the DC's domain, each member's logon. With
+    /// `may_reset` (a test from the saved state), a member that does not log on is reset.
+    fn boot_and_wait(&mut self, names: &[String], may_reset: bool) -> Result<()> {
+        // a report the last boot's guests sent late is on the serial logs this boot starts over
+        self.take_late_licenses();
+        for vm in names {
+            if !self.run_disk(vm).is_file() {
+                self.qemu_img_create(&self.zero_disk(vm), &self.run_disk(vm))?;
+            }
+            let _ = std::fs::remove_file(self.clean_marker(vm));
+        }
+        self.clear_discs(names);
+        self.offsets.clear();
+        let mut order = names.to_vec();
+        order.sort_by_key(|n| if self.vm(n).role == Role::Dc { 0 } else { 1 });
+        for (i, name) in order.iter().enumerate() {
+            self.boot_vm(name, false, i == 0)?;
+        }
+        if let Some(dc) = self.dc_name().filter(|d| names.contains(d)) {
             self.wait_ev(&dc, "LAB_DC_READY", "LAB_FAIL,ERROR", "domain controller")?;
             ok("DC ready");
         }
-        for m in &self.member_names() {
-            self.wait_logon(m, &format!("{} logon", m))?;
+        for m in self.member_names().iter().filter(|m| names.contains(m)) {
+            if may_reset {
+                self.wait_logon(m, &format!("{} logon", m))?;
+            } else {
+                self.wait_ev(m, "AGENT_START", "LAB_FAIL", &format!("{} logon", m))?;
+            }
             self.wait_ev(m, "LAB_CLIENT_READY", "LAB_FAIL,ERROR", m)?;
             ok(&format!("{} ready", m));
         }
-        if self.cmd == "up" {
-            self.summary();
-            return Ok(0);
-        }
+        self.store_license(names);
+        Ok(())
+    }
 
-        // ---- config run: each machine with steps runs them and reports; multiplex the waits
+    /// Run a test's steps on the booted lab and write the results into RES; returns 0 when
+    /// every step passed, else 1.
+    fn run_test(&mut self, res: &Path) -> Result<(i32, Vec<StepResult>)> {
         let config = self.config.clone().unwrap_or_default();
         let config_name = config.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         self.warn_old_worker();
         log(&format!("running {} (steps on {} machine(s))", config_name, self.vms.iter().filter(|v| v.has_steps()).count()));
-        let (status, step_results) = self.run_steps()?;
-
-        // decode each machine's output into runs/<id>/<machine>/
+        let r = self.run_steps();
+        // each machine's output into <run>/<machine>/, also after a failure
         for v in &self.vms {
             if !v.has_steps() {
                 continue;
@@ -2186,30 +1916,33 @@ impl MultiLab {
             let _ = std::fs::copy(&serial, dir.join("serial.log"));
             let _ = self.screendump(&v.name, &dir.join("screen.png"));
         }
-        self.settle(2.0)?;
         if !config.as_os_str().is_empty() {
             let _ = std::fs::copy(&config, res.join("config.json"));
         }
-        // runs/<id>/result.json: every step with machine, user, exit, expect, duration
+        let (status, steps) = r?;
+        self.settle(2.0)?;
+        Ok((status, steps))
+    }
+
+    /// `<run>/result.json`: every step with machine, user, exit, expect, duration.
+    fn write_result(&self, res: &Path, status: &str, steps: Vec<StepResult>) {
+        let config = self.config.clone().unwrap_or_default();
+        let config_name = config.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let inst = self.instance();
         let summary = RunResult {
             lab: inst.lab,
             environment: inst.environment,
             id: inst.id,
             hostnames: inst.hostnames,
-            config: config_name.clone(),
+            config: config_name,
             run_id: self.run_id.clone(),
             vars: self.run_vars.iter().map(|v| (v.name.clone(), if v.secret { "***".to_string() } else { v.value.clone() })).collect(),
-            status: if status == 0 { "ok" } else { "failed" }.to_string(),
-            steps: step_results,
+            status: status.to_string(),
+            steps,
         };
         if let Ok(j) = serde_json::to_string_pretty(&summary) {
             let _ = write_file(&res.join("result.json"), format!("{}\n", j));
         }
-        self.summary();
-        eprintln!("  config: {}  ->  {}", config_name, if status == 0 { "ALL STEPS OK" } else { "A STEP FAILED" });
-        eprintln!("  results: {} (per machine: <name>/step*.txt, screen.png; result.json = summary)", res.display());
-        Ok(status)
     }
 
     /// Wait for every machine-with-steps to reach LAB_RUN_DONE, reporting LAB_STEP lines as
@@ -2325,13 +2058,11 @@ fn resolve_run(config: &Path, value: serde_json::Value, lab_override: Option<&st
         if !util::is_safe_name(&def.lab) {
             bail!("{}: lab {:?} must be a lab name (A-Z 0-9 . _ -) or a path to a lab file", config.display(), def.lab);
         }
+        // what --lab NAME finds everywhere: a copy, a lab file, or a built lab's state name
         let home = Home::resolve()?;
-        match assets::lab_file(&home, &def.lab)? {
-            Some(f) => f,
-            None => match open_env(&home, &def.lab)? {
-                Some((lab_file, lab, target)) => return finish_run(config, def, lab_file, lab, Some(target)),
-                None => home.labs_dir().join(format!("{}.json", def.lab)),
-            },
+        match ops::lookup_name(&home, &def.lab)? {
+            Some(ops::Found { lab_file, lab, env }) => return finish_run(config, def, lab_file, lab, env),
+            None => home.labs_dir().join(format!("{}.json", def.lab)),
         }
     };
     if !lab_file.is_file() {

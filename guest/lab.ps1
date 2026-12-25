@@ -564,7 +564,22 @@ function Invoke-LabDc($Cfg, [string]$LabDir) {
         Set-LabPhase 'ready'
     }
     Send-WtlEvent 'LAB_DC_READY' @('domain', $d.DNSRoot, 'netbios', $d.NetBIOSName, 'dc', $env:COMPUTERNAME, 'ip', $Cfg.ip)
+    Send-LabLicense
     return 'ready'
+}
+
+# An evaluation edition's time left: WTL LAB_LICENSE machine=.. minutes=N (the host keeps it
+# in <vm>.license.json; `wtl start` warns when it runs low). Sent after the ready event, and
+# the query gets 20 s: the licensing service can be slow (or stuck), and the lab must not
+# wait for it. Best-effort, silent; nothing for a licensed (non-evaluation) Windows.
+function Send-LabLicense {
+    try {
+        $win = '55c92734-d682-4d71-983e-d6ec3f16059f'   # the Windows application ID
+        $p = @(Get-CimInstance -ClassName SoftwareLicensingProduct -Filter "ApplicationID='$win' AND PartialProductKey IS NOT NULL" -OperationTimeoutSec 20 -ErrorAction Stop) | Select-Object -First 1
+        if ($p -and [string]$p.Description -match 'EVAL') {
+            Send-WtlEvent 'LAB_LICENSE' @('machine', $env:COMPUTERNAME, 'minutes', [int]$p.GracePeriodRemaining)
+        }
+    } catch { }
 }
 
 # ---------------------------------------------------------------- client
@@ -728,6 +743,7 @@ function Invoke-LabClient($Cfg, [string]$LabDir) {
     }
     if (-not $ad) {
         Send-WtlEvent 'LAB_CLIENT_READY' @('user', $who, 'workgroup', $cs.Workgroup, 'computer', $env:COMPUTERNAME, 'ip', $Cfg.ip)
+        Send-LabLicense
         return 'ready'
     }
     # boots from the 0 state start DC and client together: the program should find the domain up
@@ -739,6 +755,7 @@ function Invoke-LabClient($Cfg, [string]$LabDir) {
         Send-LabPhase "DC lookup failed: $($_.Exception.Message)"
     }
     Send-WtlEvent 'LAB_CLIENT_READY' @('user', $who, 'domain', $cs.Domain, 'computer', $env:COMPUTERNAME, 'dc', $dc, 'ip', $Cfg.ip)
+    Send-LabLicense
     return 'ready'
 }
 
@@ -785,11 +802,14 @@ function Invoke-SvcRequest($Req, [int]$TimeoutS = 120) {
     return $res
 }
 
-# Assign each mounted disc its fixed drive letter (needs privilege -> the SYSTEM worker).
+# Assign each mounted disc its fixed drive letter (needs privilege -> the SYSTEM worker). A
+# wtl disc in the way moves to a letter none of these mounts wants.
 function Set-LabMounts($Mounts) {
+    $reserved = ''
+    foreach ($m in @($Mounts)) { if ($m) { $reserved += ([string]$m.letter).ToUpper() } }
     foreach ($m in @($Mounts)) {
         $letter = ([string]$m.letter).ToUpper()
-        $res = Invoke-SvcRequest @{ action = 'mount'; letter = $letter }
+        $res = Invoke-SvcRequest @{ action = 'mount'; letter = $letter; reserved = $reserved }
         if (-not $res.ok) { throw "mount ${letter}: failed: $($res.error)" }
         Send-WtlEvent 'LAB_MOUNT' @('letter', $res.letter, 'host', [string]$m.host)
     }
@@ -833,6 +853,13 @@ function Invoke-LabMemberSteps($Cfg) {
 
     Update-LabPolicy $Cfg
     Set-LabMounts $run.mounts
+    # a run whose steps already ran (the machine rebooted, or was started again with the same
+    # control disc): its mounts are set again, its steps do not run twice
+    $done = Get-LabRunDoneFile $run
+    if ($done -and (Test-Path -LiteralPath $done)) {
+        Send-WtlEvent 'LAB_RUN_DONE' @('machine', $machine, 'steps', 0) 'the steps of this run already ran'
+        return 'done'
+    }
     # the run's vars, in the environment of every step started here (the logged-on user's);
     # the SYSTEM worker gets them with each request
     $runEnv = Get-LabRunEnv $Cfg
@@ -845,7 +872,17 @@ function Invoke-LabMemberSteps($Cfg) {
         [void](Invoke-LabMultiStep $Cfg $machine $n $s $stepWait)
     }
     Send-WtlEvent 'LAB_RUN_DONE' @('machine', $machine, 'steps', $n)
+    if ($done) { try { [System.IO.File]::WriteAllText($done, (Get-Date).ToString('o')) } catch { } }
     return 'done'
+}
+
+# C:\WTL\run\<run id>.done: written once a run's steps ran; $null for a run without an id.
+function Get-LabRunDoneFile($Run) {
+    $id = [string]$Run.id
+    if (-not $id -or $id -notmatch '^[A-Za-z0-9._-]+$') { return $null }
+    $dir = 'C:\WTL\run'
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    return (Join-Path $dir ($id + '.done'))
 }
 
 # Run one step on this machine. $S has: as (system|logon|user), user, password, path, args,
@@ -859,24 +896,16 @@ function Invoke-LabMultiStep($Cfg, [string]$Machine, [int]$N, $S, [int]$TimeoutS
     $runDir = 'C:\WTL\run'
     if (-not (Test-Path $runDir)) { New-Item -ItemType Directory -Path $runDir -Force | Out-Null }
     $out = Join-Path $runDir ("step$N.out"); $err = Join-Path $runDir ("step$N.err")
-    $cwd = [System.IO.Path]::GetDirectoryName($path)
-    if (-not $cwd) { $cwd = ($path.Substring(0, 2) + '\') }
 
-    $req = @{ action = 'run'; path = $path; cwd = $cwd; timeout = $TimeoutS; out = $out; err = $err;
-              args = $argsLine; keep_running = $keep; env = (Get-LabRunEnv $Cfg) }
-    if ($as -eq 'user') {
-        $req['user'] = [string]$S.user
-        $req['password'] = [string]$S.password
-        # a domain user in an AD lab, a local account ('.') in a workgroup
-        $req['domain'] = [string]$Cfg.netbios
-        if ([string]$Cfg.mode -eq 'workgroup') { $req['domain'] = '.' }
-    }
-
-    if ($as -eq 'logon') {
+    $launch = Resolve-LabRun $path $argsLine $as
+    if (-not $launch.ok) {
+        $res = @{ ok = $false; error = $launch.error }
+    } elseif ($as -eq 'logon') {
         # run in this machine's own interactive session (the logged-on user)
-        $res = Invoke-LabStepForeground $N $path $argsLine $cwd $out $err $TimeoutS $keep
+        $res = Invoke-LabStepForeground $N $launch $out $err $TimeoutS $keep
     } else {
         # 'system' or 'user': the SYSTEM worker runs it
+        $req = New-LabSvcRun $Cfg $launch $as ([string]$S.user) ([string]$S.password) (Get-LabRunEnv $Cfg) $TimeoutS $out $err $keep
         $res = Invoke-SvcRequest $req ($TimeoutS + 60)
     }
     if (-not $res.ok) {
@@ -897,44 +926,188 @@ function Invoke-LabMultiStep($Cfg, [string]$Machine, [int]$N, $S, [int]$TimeoutS
     return 0
 }
 
-# What a program path turns into: (file, argument line). .ps1 via powershell, .bat/.cmd via
-# cmd, .msi via msiexec, anything else (an .exe, or a command found on PATH) run directly.
-function Get-LabLaunch([string]$Path, [string]$ArgsLine) {
-    $ext = [System.IO.Path]::GetExtension($Path).ToLowerInvariant()
-    $file = $Path; $argLine = ''
-    if ($ext -eq '.ps1') {
-        $file = 'powershell.exe'; $argLine = '-NoProfile -ExecutionPolicy Bypass -File "' + $Path + '"'
-        if ($ArgsLine) { $argLine += ' ' + $ArgsLine }
-    } elseif ($ext -eq '.bat' -or $ext -eq '.cmd') {
-        $file = $env:ComSpec; $argLine = '/d /c ""' + $Path + '"'
-        if ($ArgsLine) { $argLine += ' ' + $ArgsLine }
-        $argLine += '"'
-    } elseif ($ext -eq '.msi') {
-        $file = 'msiexec.exe'; $argLine = '/i "' + $Path + '" /qn /norestart'
-        if ($ArgsLine) { $argLine += ' ' + $ArgsLine }
-    } elseif ($ArgsLine) {
-        $argLine = $ArgsLine
-    }
-    return @($file, $argLine)
+# ---------------------------------------------------------------- how a program is started
+#
+# What a step's `run` (or `wtl exec --run`) names, and how it is started:
+#   a path with a drive   started by its type (below)
+#   a cmd built-in        cmd.exe /d /c <name> <args>        ($LabBuiltins, as in src/labdef.rs)
+#   any other name        looked up on the PATH, then started by its type
+# By type:
+#   .ps1        powershell.exe -NoProfile -ExecutionPolicy Bypass -File "<path>" <args>
+#   .bat .cmd   cmd.exe /d /c ""<path>" <args>"
+#   .msi        msiexec.exe /i "<path>" /qn /norestart <args>
+#   any other   "<path>" <args>   (.exe, .com)
+# The PATH is read from the registry at each start, so a program an earlier step installed is
+# found: the machine's PATH, and for the logged-on user also that user's own. The result's
+# file is always an .exe with its full path, and its argument line complete: the SYSTEM worker
+# (C:\WTL\labsvc.ps1, part of the lab's disk, so maybe from an older wtl that picks a launcher
+# by the extension itself) then runs it as it is. A program found on the PATH starts in the
+# user's profile folder (C:\WTL\run as system, the public profile as another user); a path
+# with a drive in its own folder.
+
+$LabBuiltins = @('assoc', 'call', 'cd', 'chdir', 'cls', 'copy', 'date', 'del', 'dir', 'echo', 'erase', 'for', 'ftype',
+                 'if', 'md', 'mkdir', 'mklink', 'move', 'path', 'popd', 'pushd', 'rd', 'ren', 'rename', 'rmdir', 'set',
+                 'start', 'time', 'title', 'type', 'ver', 'verify', 'vol')
+$LabRunExt = @('.exe', '.com', '.bat', '.cmd', '.ps1', '.msi')
+
+# The environment's variables as a new logon would see them: this process's, then the
+# machine's from the registry, then (with $WithUser) the user's. A program installed after this
+# session's logon may have added a variable and a PATH entry naming it (%FOO_HOME%\bin).
+$LabEnvKeyMachine = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+$LabEnvKeyUser = 'HKCU:\Environment'
+
+# A registry key's values, unexpanded: name -> text ({} if the key is missing).
+function Get-LabRegEnv([string]$Key) {
+    $h = @{}
+    try {
+        $k = Get-Item -LiteralPath $Key -ErrorAction Stop
+        foreach ($n in $k.GetValueNames()) {
+            if ($n) { $h[$n] = [string]$k.GetValue($n, '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) }
+        }
+    } catch { }
+    return $h
 }
 
-# Run a step in the current (logged-on) session, capturing its stdout/stderr to files. With
-# $Keep, a program still running at the deadline is left running and counts as "running".
-function Invoke-LabStepForeground([int]$N, [string]$Path, [string]$ArgsLine, [string]$Cwd, [string]$Out, [string]$Err, [int]$TimeoutS, [bool]$Keep) {
+# $Text with each %NAME% replaced from $Vars (a PowerShell hashtable: names in any case); an
+# unknown one stays as it is.
+function Expand-LabEnvText([string]$Text, $Vars) {
+    return [regex]::Replace($Text, '%([^%]+)%', {
+        param($m)
+        $n = $m.Groups[1].Value
+        if ($Vars.ContainsKey($n)) { return [string]$Vars[$n] }
+        return $m.Value
+    })
+}
+
+# The PATH folders, fresh from the registry: the machine's, then (with $WithUser) the user's,
+# each %NAME% expanded against the variables a new logon would have.
+function Get-LabSearchPath([bool]$WithUser) {
+    $vars = @{}
+    foreach ($e in [Environment]::GetEnvironmentVariables('Process').GetEnumerator()) { $vars[[string]$e.Key] = [string]$e.Value }
+    $layers = @(Get-LabRegEnv $LabEnvKeyMachine)
+    if ($WithUser) { $layers += @(Get-LabRegEnv $LabEnvKeyUser) }
+    foreach ($l in $layers) {
+        foreach ($n in @($l.Keys)) {
+            if ($n -ne 'Path') { $vars[$n] = Expand-LabEnvText $l[$n] $vars }
+        }
+    }
+    $dirs = @()
+    foreach ($l in $layers) {
+        foreach ($d in ((Expand-LabEnvText ([string]$l['Path']) $vars) -split ';')) {
+            $d = $d.Trim().Trim('"')
+            if ($d) { $dirs += $d }
+        }
+    }
+    return $dirs
+}
+
+# The first PATH folder holding $Name (a known extension), else $Name + .exe .com .bat .cmd
+# (each folder in turn, as cmd does); '' if none.
+function Find-LabOnPath([string]$Name, $Dirs) {
+    $ext = [System.IO.Path]::GetExtension($Name).ToLowerInvariant()
+    $cands = @($Name)
+    if ($LabRunExt -notcontains $ext) { $cands = @(($Name + '.exe'), ($Name + '.com'), ($Name + '.bat'), ($Name + '.cmd')) }
+    foreach ($d in @($Dirs)) {
+        foreach ($c in $cands) {
+            $p = ''
+            try { $p = [System.IO.Path]::Combine($d, $c) } catch { continue }
+            if (Test-Path -LiteralPath $p -PathType Leaf) { return $p }
+        }
+    }
+    return ''
+}
+
+# How to start $Run with $ArgsLine as $As (logon|system|user): @{ ok; error; file; argLine;
+# cwd; searchPath } (searchPath: the PATH the program gets, ';'-joined).
+function Resolve-LabRun([string]$Run, [string]$ArgsLine, [string]$As) {
+    $sys = Join-Path $env:SystemRoot 'System32'
+    $cmd = Join-Path $sys 'cmd.exe'
+    $dirs = @(Get-LabSearchPath ($As -eq 'logon'))
+    $r = @{ ok = $true; error = ''; file = ''; argLine = ''; cwd = ''; searchPath = ($dirs -join ';') }
+    $tail = ''; if ($ArgsLine) { $tail = ' ' + $ArgsLine }
+    $Run = $Run.Replace('/', '\')
+    if ($As -eq 'logon') { $r.cwd = $env:USERPROFILE }
+    elseif ($As -eq 'system') { $r.cwd = 'C:\WTL\run' }
+    else { $r.cwd = $env:PUBLIC }
+    if ($Run -match '^[A-Za-z]:\\') {
+        $path = $Run
+        $r.cwd = [System.IO.Path]::GetDirectoryName($path)
+        if (-not $r.cwd) { $r.cwd = $path.Substring(0, 3) }
+    } elseif ($Run.StartsWith('\\')) {
+        # a UNC path (wtl exec only): cmd cannot start in a share, so the default folder
+        $path = $Run
+    } else {
+        if ($LabBuiltins -contains $Run.ToLowerInvariant()) {
+            $r.file = $cmd; $r.argLine = '/d /c ' + $Run + $tail
+            return $r
+        }
+        $path = Find-LabOnPath $Run $dirs
+        if (-not $path) {
+            $r.ok = $false
+            $r.error = "'$Run' is not a cmd built-in, and not found on the PATH ($($r.searchPath))"
+            return $r
+        }
+    }
+    $ext = [System.IO.Path]::GetExtension($path).ToLowerInvariant()
+    if ($ext -eq '.ps1') {
+        $r.file = Join-Path $sys 'WindowsPowerShell\v1.0\powershell.exe'
+        $r.argLine = '-NoProfile -ExecutionPolicy Bypass -File "' + $path + '"' + $tail
+    } elseif ($ext -eq '.bat' -or $ext -eq '.cmd') {
+        $r.file = $cmd; $r.argLine = '/d /c ""' + $path + '"' + $tail + '"'
+    } elseif ($ext -eq '.msi') {
+        $r.file = Join-Path $sys 'msiexec.exe'; $r.argLine = '/i "' + $path + '" /qn /norestart' + $tail
+    } else {
+        $r.file = $path; $r.argLine = $ArgsLine
+    }
+    return $r
+}
+
+# The SYSTEM worker's request to start $Launch (from Resolve-LabRun) as system, or as another
+# lab user ($As 'user'). As system it gets the fresh machine PATH; another user's logon makes
+# its own environment.
+function New-LabSvcRun($Cfg, $Launch, [string]$As, [string]$User, [string]$Password, $EnvH, [int]$TimeoutS, [string]$Out, [string]$Err, [bool]$Keep) {
+    $envR = @{}
+    foreach ($k in @($EnvH.Keys)) { $envR[$k] = $EnvH[$k] }
+    if ($As -ne 'user' -and $Launch.searchPath) { $envR['PATH'] = $Launch.searchPath }
+    $req = @{ action = 'run'; path = $Launch.file; cwd = $Launch.cwd; timeout = $TimeoutS; out = $Out; err = $Err;
+              args = $Launch.argLine; keep_running = $Keep; env = $envR }
+    if ($As -eq 'user') {
+        $req['user'] = $User
+        $req['password'] = $Password
+        # a domain user in an AD lab, a local account ('.') in a workgroup
+        $req['domain'] = [string]$Cfg.netbios
+        if ([string]$Cfg.mode -eq 'workgroup') { $req['domain'] = '.' }
+    }
+    return $req
+}
+
+# Start $Launch (from Resolve-LabRun) in this (logged-on) session with stdout/stderr to files
+# and an empty stdin, and the fresh PATH and $EnvH in its environment; returns the process.
+function Start-LabLaunch($Launch, [string]$Out, [string]$Err, $EnvH) {
     $runDir = 'C:\WTL\run'
     $inF = Join-Path $runDir 'empty.in'
     foreach ($f in @($Out, $Err)) { if (Test-Path $f) { Remove-Item $f -Force } }
     [System.IO.File]::WriteAllText($inF, '')
-    $launch = Get-LabLaunch $Path $ArgsLine
-    $file = $launch[0]; $argLine = $launch[1]
-    $sp = @{ FilePath = $file; PassThru = $true; NoNewWindow = $true;
+    $sp = @{ FilePath = $Launch.file; PassThru = $true; NoNewWindow = $true;
              RedirectStandardOutput = $Out; RedirectStandardError = $Err; RedirectStandardInput = $inF }
-    if (Test-Path -LiteralPath $Cwd) { $sp['WorkingDirectory'] = $Cwd }
-    if ($argLine) { $sp['ArgumentList'] = $argLine }
+    if ($Launch.cwd -and (Test-Path -LiteralPath $Launch.cwd)) { $sp['WorkingDirectory'] = $Launch.cwd }
+    if ($Launch.argLine) { $sp['ArgumentList'] = $Launch.argLine }
+    $set = @{}
+    foreach ($k in @($EnvH.Keys)) { $set[$k] = $EnvH[$k] }
+    if ($Launch.searchPath) { $set['PATH'] = $Launch.searchPath }
+    $old = @{}
+    foreach ($k in $set.Keys) { $old[$k] = [Environment]::GetEnvironmentVariable($k, 'Process'); [Environment]::SetEnvironmentVariable($k, $set[$k], 'Process') }
+    try { $proc = Start-Process @sp } finally { foreach ($k in $old.Keys) { [Environment]::SetEnvironmentVariable($k, $old[$k], 'Process') } }
+    try { $null = $proc.Handle } catch { }
+    return $proc
+}
+
+# Run a step in the current (logged-on) session, capturing its stdout/stderr to files. With
+# $Keep, a program still running at the deadline is left running and counts as "running".
+function Invoke-LabStepForeground([int]$N, $Launch, [string]$Out, [string]$Err, [int]$TimeoutS, [bool]$Keep) {
     $t0 = [DateTime]::Now
     $proc = $null
-    try { $proc = Start-Process @sp } catch { return @{ ok = $false; error = $_.Exception.Message } }
-    try { $null = $proc.Handle } catch { }
+    try { $proc = Start-LabLaunch $Launch $Out $Err @{} } catch { return @{ ok = $false; error = $_.Exception.Message } }
     $deadline = $t0.AddSeconds([Math]::Max(5, $TimeoutS))
     $timedOut = $false
     while (-not $proc.HasExited) {
@@ -1017,10 +1190,10 @@ function Send-LabExecOutput($S, [bool]$Final) {
 
 # Give drive $Letter its letter again (its disc was just changed; Windows may need a moment to
 # see the new one).
-function Set-LabExecMount([string]$Letter) {
+function Set-LabExecMount([string]$Letter, [string]$Reserved) {
     $until = [DateTime]::Now.AddSeconds(30 * $script:LabSlow)
     while ($true) {
-        $res = Invoke-SvcRequest @{ action = 'mount'; letter = $Letter }
+        $res = Invoke-SvcRequest @{ action = 'mount'; letter = $Letter; reserved = $Reserved }
         if ($res.ok) { return }
         if ([DateTime]::Now -ge $until) { throw "mount ${Letter}: failed: $($res.error)" }
         Start-Sleep -Seconds 1
@@ -1041,39 +1214,22 @@ function Invoke-LabExec($Cfg, $Req) {
     $out = @{ path = (Join-Path $runDir "exec-$id.out"); name = "x${id}out"; off = [long]0; seq = 0; total = [long]0 }
     $err = @{ path = (Join-Path $runDir "exec-$id.err"); name = "x${id}err"; off = [long]0; seq = 0; total = [long]0 }
     $exit = 'launchfail'; $note = ''
-    $proc = $null; $resPath = $null; $oldEnv = @{}
+    $proc = $null; $resPath = $null
     try {
         if (-not (Test-Path $runDir)) { New-Item -ItemType Directory -Path $runDir -Force | Out-Null }
-        foreach ($l in @($Req.letters | Where-Object { $_ })) { Set-LabExecMount (([string]$l).ToUpper()) }
+        $letters = @($Req.letters | Where-Object { $_ } | ForEach-Object { ([string]$_).ToUpper() })
+        foreach ($l in $letters) { Set-LabExecMount $l (-join $letters) }
         # the boot's run vars, then the request's own
         $envH = Get-LabRunEnv $Cfg
         if ($Req.env -ne $null) { foreach ($p in $Req.env.PSObject.Properties) { $envH[[string]$p.Name] = [string]$p.Value } }
-        $cwd = ''
-        if ($path -match '^[A-Za-z]:\\') { $cwd = [System.IO.Path]::GetDirectoryName($path); if (-not $cwd) { $cwd = $path.Substring(0, 3) } }
+        $launch = Resolve-LabRun $path $argsLine $as
+        if (-not $launch.ok) { throw $launch.error }
         if ($as -eq 'logon') {
-            foreach ($f in @($out.path, $err.path)) { if (Test-Path $f) { Remove-Item $f -Force } }
-            $inF = Join-Path $runDir 'empty.in'
-            [System.IO.File]::WriteAllText($inF, '')
-            $launch = Get-LabLaunch $path $argsLine
-            $sp = @{ FilePath = $launch[0]; PassThru = $true; NoNewWindow = $true;
-                     RedirectStandardOutput = $out.path; RedirectStandardError = $err.path; RedirectStandardInput = $inF }
-            if (-not $cwd) { $cwd = $env:USERPROFILE }
-            if ($cwd -and (Test-Path -LiteralPath $cwd)) { $sp['WorkingDirectory'] = $cwd }
-            if ($launch[1]) { $sp['ArgumentList'] = $launch[1] }
-            foreach ($k in $envH.Keys) { $oldEnv[$k] = [Environment]::GetEnvironmentVariable($k, 'Process'); [Environment]::SetEnvironmentVariable($k, $envH[$k], 'Process') }
-            try { $proc = Start-Process @sp } finally { foreach ($k in $oldEnv.Keys) { [Environment]::SetEnvironmentVariable($k, $oldEnv[$k], 'Process') } }
-            try { $null = $proc.Handle } catch { }
+            $proc = Start-LabLaunch $launch $out.path $err.path $envH
         } else {
             # system, or another lab user: the SYSTEM worker runs it; the request is written here
             # (not with Invoke-SvcRequest, which blocks) so the output can be sent while it runs
-            $req = @{ action = 'run'; path = $path; cwd = $cwd; timeout = $timeout; out = $out.path; err = $err.path;
-                      args = $argsLine; keep_running = $false; env = $envH }
-            if ($as -eq 'user') {
-                $req['user'] = [string]$Req.user
-                $req['password'] = [string]$Req.password
-                $req['domain'] = [string]$Cfg.netbios
-                if ([string]$Cfg.mode -eq 'workgroup') { $req['domain'] = '.' }
-            }
+            $req = New-LabSvcRun $Cfg $launch $as ([string]$Req.user) ([string]$Req.password) $envH $timeout $out.path $err.path $false
             if (-not (Test-Path $SvcDir)) { New-Item -ItemType Directory -Path $SvcDir -Force | Out-Null }
             $sid = [Guid]::NewGuid().ToString('N')
             $resPath = Join-Path $SvcDir ($sid + '.res.json')
@@ -1355,6 +1511,9 @@ function Invoke-Lab([string]$LabDir) {
         $msg = $_.Exception.Message
         try { $msg = "$msg (line $($_.InvocationInfo.ScriptLineNumber))" } catch { }
         Send-WtlEvent 'LAB_FAIL' @() $msg
+        # the machine stays up for a look (a failed rename, a failed step): it still takes
+        # `wtl exec` commands when it has the exec drive
+        if ($cfg -ne $null -and $cfg.exec) { try { Watch-LabExec $cfg } catch { } }
         return 'fail'
     }
 }

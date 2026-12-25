@@ -180,6 +180,15 @@ fn allocated(md: &std::fs::Metadata) -> u64 {
 /// Whole GiB free on the file system holding P (its nearest existing ancestor); None where
 /// it cannot be read.
 pub fn free_gb(p: &Path) -> Option<u64> {
+    free_bytes(p).map(|b| b >> 30)
+}
+
+/// Bytes free on the file system holding P (its nearest existing ancestor); None where it
+/// cannot be read. `WTL_TEST_FREE_BYTES` sets it in tests.
+pub fn free_bytes(p: &Path) -> Option<u64> {
+    if let Some(v) = std::env::var("WTL_TEST_FREE_BYTES").ok().and_then(|v| v.parse().ok()) {
+        return Some(v);
+    }
     let d = p.ancestors().find(|a| a.is_dir())?;
     #[cfg(unix)]
     {
@@ -189,13 +198,61 @@ pub fn free_gb(p: &Path) -> Option<u64> {
         if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
             return None;
         }
-        Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64) >> 30)
+        Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
     }
     #[cfg(not(unix))]
     {
         let _ = d;
         None
     }
+}
+
+/// A size for people: `512 B`, `3.4 GiB`.
+pub fn human_bytes(b: u64) -> String {
+    const U: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = b as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i + 1 < U.len() {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{} B", b)
+    } else {
+        format!("{:.1} {}", v, U[i])
+    }
+}
+
+/// A time span as written on the command line: a positive whole number and a unit, `30s`,
+/// `15m`, `2h`, `30d`.
+pub fn parse_duration(s: &str) -> Result<std::time::Duration, String> {
+    let t = s.trim();
+    let (num, unit) = t.split_at(t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len()));
+    let mult = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86400,
+        "" => return Err(format!("{:?} needs a unit: s, m, h or d (30s, 15m, 2h, 30d)", s)),
+        _ => return Err(format!("{:?} is not a time: a whole number and s, m, h or d (30s, 15m, 2h, 30d)", s)),
+    };
+    let n: u64 = num.parse().map_err(|_| format!("{:?} is not a time: a whole number and s, m, h or d (30s, 15m, 2h, 30d)", s))?;
+    if n == 0 {
+        return Err(format!("{:?}: the time must be more than 0", s));
+    }
+    n.checked_mul(mult).map(std::time::Duration::from_secs).ok_or_else(|| format!("{:?} is too long", s))
+}
+
+/// A duration back in the shortest exact form `parse_duration` reads (`90m` stays `90m`,
+/// `7200s` becomes `2h`).
+pub fn format_duration(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    for (u, m) in [("d", 86400), ("h", 3600), ("m", 60)] {
+        if s > 0 && s.is_multiple_of(m) {
+            return format!("{}{}", s / m, u);
+        }
+    }
+    format!("{}s", s)
 }
 
 /// Find an executable like `command -v` (PATH search; PATHEXT on Windows).
@@ -238,6 +295,24 @@ fn is_executable(p: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durations() {
+        use std::time::Duration as D;
+        assert_eq!(parse_duration("30s"), Ok(D::from_secs(30)));
+        assert_eq!(parse_duration("15m"), Ok(D::from_secs(900)));
+        assert_eq!(parse_duration("2h"), Ok(D::from_secs(7200)));
+        assert_eq!(parse_duration("30d"), Ok(D::from_secs(30 * 86400)));
+        for bad in ["", "90", "0m", "1.5h", "-3m", "3 m", "3M", "m", "2w"] {
+            assert!(parse_duration(bad).is_err(), "{:?}", bad);
+        }
+        assert!(parse_duration("90").unwrap_err().contains("needs a unit"));
+        assert_eq!(format_duration(D::from_secs(7200)), "2h");
+        assert_eq!(format_duration(D::from_secs(5400)), "90m");
+        assert_eq!(format_duration(D::from_secs(61)), "61s");
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(3 << 30), "3.0 GiB");
+    }
 
     #[test]
     fn int_like_python() {

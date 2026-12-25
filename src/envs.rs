@@ -1,16 +1,15 @@
-//! Environments: copies of a lab, spawned on the fly from its 0 state (`wtl up LAB --new`).
+//! Thin copies of a lab (`wtl copy-thin`; "environments" in 0.8.0).
 //!
-//! An environment is a state folder of its own, `<state_dir>/<lab>-<suffix>/`, whose 0-state
-//! disks are thin overlays on the lab's. Inside, it is the same lab (computer names, domain,
-//! IPs, CA); it differs by its name, a random id and its own lab LAN port, so the environments
-//! of one lab run side by side without seeing each other. `env.json` in the folder says what it
-//! was made from.
+//! A thin copy is a state folder of its own, `<state_dir>/<name>/`, whose saved disks hold only
+//! what differs from its original's saved disks, which they are backed by. Inside, it is the
+//! same lab (computer names, domain, IPs, CA); it differs by its name, a random id and its own
+//! lab LAN port, so copies of one lab run side by side without seeing each other. `env.json` in
+//! the folder says what it was made from.
 //!
-//! The lab's 0-state disks an environment uses are hard-linked under
-//! `<lab state>/frozen/<0-state id>/` when the first environment is made from them. `wtl
-//! rebuild LAB` deletes the lab's own disk files, but the links keep that data alive for the
-//! environments (no copy, no rename, a running environment is not touched); a frozen folder
-//! goes when the last environment using it is removed ([`gc_frozen`]).
+//! A copy made by 0.8.0 (`wtl up LAB --new`, env.json without `format`) is backed by a hard link
+//! of its lab's saved disk under `<lab state>/frozen/<0-state id>/`, and keeps working: the
+//! backing files of every disk are read from the disks themselves ([`crate::layers`]), never
+//! derived from names, so nothing it still reads from is deleted.
 
 use crate::home::Home;
 use crate::util;
@@ -22,6 +21,9 @@ use std::path::{Path, PathBuf};
 /// `<state_dir>/<name>/env.json`
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct EnvFile {
+    /// 2 once written by this `wtl`; absent (0) in one made by 0.8.0 that was not written since
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub format: u32,
     /// the lab's state name (`school`)
     pub lab: String,
     /// the lab file this is an environment of (absolute)
@@ -31,8 +33,11 @@ pub struct EnvFile {
     #[serde(default)]
     pub note: String,
     pub created_at: String,
-    /// the id of the lab's 0 state it was made from, and the folder of its frozen disks
+    /// 0.8.0 copies only: the id of the lab's 0 state it was made from, and the folder of its
+    /// frozen disks
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub zero_id: String,
+    #[serde(default, skip_serializing_if = "is_empty_path")]
     pub frozen: PathBuf,
     /// its own lab LAN port (a lab with a `network`)
     #[serde(default)]
@@ -46,13 +51,36 @@ pub struct EnvFile {
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub hostnames: IndexMap<String, String>,
     /// the renames this environment did itself: "pending" while its machines are renamed,
-    /// "done", or "failed" (then only `wtl rebuild` and `wtl rm` act on it); absent without any
+    /// "done", or "failed" (then only status, exec, start, stop, reset and delete act on it; a
+    /// reset also repairs a "pending" one whose wtl was killed); absent without any
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rename_state: Option<String>,
+    /// while a rename is pending or failed: the computer names before it (key -> name), what
+    /// `wtl reset` brings back
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rename_from: Option<IndexMap<String, String>>,
     /// the renames this environment did itself (machine key -> computer name), replayed by
     /// `wtl rebuild`
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub renamed: IndexMap<String, String>,
+    /// how long it may go unused before it expires (`30d`), or `never`; absent: never (a copy
+    /// made by 0.8.0)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<String>,
+    /// when it was last used (RFC 3339, UTC)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used: Option<String>,
+    /// when `wtl` warned that it expired (RFC 3339, UTC); it may be deleted 7 days later
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry_warned_at: Option<String>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+fn is_empty_path(p: &Path) -> bool {
+    p.as_os_str().is_empty()
 }
 
 impl EnvFile {
@@ -87,10 +115,23 @@ pub fn load(home: &Home, name: &str) -> Result<Option<EnvFile>> {
     serde_json::from_str(&text).map(Some).map_err(|e| anyhow!("{}: {}", p.display(), e))
 }
 
-/// Write `env.json` into an environment's state folder.
+/// Write `env.json` into a copy's state folder (a new file, then renamed over the old one),
+/// always as format 2 (a 0.8.0 one is upgraded the first time it is written; its `zero_id`
+/// and `frozen` stay).
 pub fn save(state: &Path, e: &EnvFile) -> Result<()> {
-    let p = state.join(ENV_JSON);
-    std::fs::write(&p, format!("{}\n", serde_json::to_string_pretty(e)?)).with_context(|| format!("cannot write {}", p.display()))
+    let e = EnvFile { format: 2, ..e.clone() };
+    write_atomic(&state.join(ENV_JSON), format!("{}\n", serde_json::to_string_pretty(&e)?).as_bytes())
+}
+
+/// Write a file so that a reader sees the old or the new content, never a part: a temporary
+/// file next to it, flushed, then renamed over it.
+pub fn write_atomic(p: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let tmp = p.with_extension(format!("tmp{}", std::process::id()));
+    let mut f = std::fs::File::create(&tmp).with_context(|| format!("cannot write {}", tmp.display()))?;
+    f.write_all(data).and_then(|_| f.sync_all()).with_context(|| format!("cannot write {}", tmp.display()))?;
+    drop(f);
+    std::fs::rename(&tmp, p).with_context(|| format!("cannot write {}", p.display()))
 }
 
 /// Every environment in the home, by name.
@@ -168,7 +209,7 @@ pub fn plan_renames(lab: &str, machines: &[(String, String)], suffix: &str, item
         let n = format!("{}-{}", k, suffix).to_ascii_uppercase();
         if n.len() > 15 {
             bail!(
-                "--rename {}: {} would be {} characters (Windows allows 15): give it a name ({}=NAME) or the environment a shorter --name",
+                "--rename-machine {}: {} would be {} characters (Windows allows 15): give it a name ({}=NAME) or the copy a shorter --name",
                 k,
                 n,
                 n.len(),
@@ -182,13 +223,14 @@ pub fn plan_renames(lab: &str, machines: &[(String, String)], suffix: &str, item
     for item in items.iter().flat_map(|i| i.split(',')).map(str::trim).filter(|i| !i.is_empty()) {
         match item.split_once('=') {
             Some((k, n)) => {
-                let key =
-                    key_of(k.trim()).ok_or_else(|| anyhow!("--rename {}: {} has no machine {} (machines: {})", item, lab, k, keys()))?;
+                let key = key_of(k.trim())
+                    .ok_or_else(|| anyhow!("--rename-machine {}: {} has no machine {} (machines: {})", item, lab, k, keys()))?;
                 exact.insert(key, n.trim().to_ascii_uppercase());
             }
             None if item.eq_ignore_ascii_case("all") => generated_for.extend(machines.iter().map(|(m, _)| m.clone())),
-            None => generated_for
-                .push(key_of(item).ok_or_else(|| anyhow!("--rename {}: {} has no machine {} (machines: {})", item, lab, item, keys()))?),
+            None => generated_for.push(
+                key_of(item).ok_or_else(|| anyhow!("--rename-machine {}: {} has no machine {} (machines: {})", item, lab, item, keys()))?,
+            ),
         }
     }
     let mut out: IndexMap<String, String> = IndexMap::new();
@@ -233,20 +275,6 @@ pub fn pick_lan_port(home: &Home, labs_ports: &[u16]) -> Result<u16> {
                 && std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok()
         })
         .ok_or_else(|| anyhow!("no free lab LAN port in 47100-47999"))
-}
-
-/// Delete the lab's frozen 0-state folders no environment uses any more.
-pub fn gc_frozen(home: &Home, lab_state: &Path) {
-    let frozen = lab_state.join("frozen");
-    let Ok(rd) = std::fs::read_dir(&frozen) else { return };
-    let used: Vec<PathBuf> = all(home).into_iter().map(|(_, e)| util::canon(&e.frozen)).collect();
-    for e in rd.flatten() {
-        let p = util::canon(&e.path());
-        if !used.contains(&p) {
-            let _ = std::fs::remove_dir_all(&p);
-        }
-    }
-    let _ = std::fs::remove_dir(&frozen); // only when empty
 }
 
 /// The environments made from the lab whose state folder is `lab_state_name`.

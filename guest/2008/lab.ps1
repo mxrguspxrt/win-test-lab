@@ -360,6 +360,8 @@ function Invoke-LabClient($Cfg, [string]$LabDir) {
         throw "logged on as $who, expected $want\$user (autologon)"
     }
     $cs = Get-WmiObject -Class Win32_ComputerSystem
+    # no LAB_LICENSE here: the 2008 R2 Test Drive VHD is an evaluation whose grace period ran
+    # out long ago (it reports 0 minutes until slmgr /rearm), and a new image is the same VHD
     Send-WtlEvent 'LAB_CLIENT_READY' @('user', $who, 'workgroup', $cs.Workgroup, 'computer', $env:COMPUTERNAME, 'ip', $Cfg.ip)
     return 'ready'
 }
@@ -408,12 +410,15 @@ function Invoke-SvcRequest($Req, [int]$TimeoutS = 120) {
     return $res
 }
 
-# Assign each mounted disc its fixed drive letter (needs privilege -> the SYSTEM worker).
+# Assign each mounted disc its fixed drive letter (needs privilege -> the SYSTEM worker). A
+# wtl disc in the way moves to a letter none of these mounts wants.
 function Set-LabMounts($Mounts) {
+    $reserved = ''
+    foreach ($m in @($Mounts)) { if ($m) { $reserved += ([string]$m.letter).ToUpper() } }
     foreach ($m in @($Mounts)) {
         if (-not $m) { continue }
         $letter = ([string]$m.letter).ToUpper()
-        $res = Invoke-SvcRequest @{ action = 'mount'; letter = $letter }
+        $res = Invoke-SvcRequest @{ action = 'mount'; letter = $letter; reserved = $reserved }
         if (-not $res.ok) { throw "mount ${letter}: failed: $($res.error)" }
         Send-WtlEvent 'LAB_MOUNT' @('letter', $res.letter, 'host', [string]$m.host)
     }
@@ -442,6 +447,13 @@ function Invoke-LabMemberSteps($Cfg) {
     $defWait = 60; if ($run.wait) { try { $defWait = [int]$run.wait } catch { } }
 
     Set-LabMounts $run.mounts
+    # a run whose steps already ran (the machine rebooted, or was started again with the same
+    # control disc): its mounts are set again, its steps do not run twice
+    $done = Get-LabRunDoneFile $run
+    if ($done -and (Test-Path -LiteralPath $done)) {
+        Send-WtlEvent 'LAB_RUN_DONE' @('machine', $machine, 'steps', 0) 'the steps of this run already ran'
+        return 'done'
+    }
     # the run's vars, in the environment of every step started here (the logged-on user's);
     # the SYSTEM worker gets them with each request
     $runEnv = Get-LabRunEnv $Cfg
@@ -454,7 +466,17 @@ function Invoke-LabMemberSteps($Cfg) {
         [void](Invoke-LabMultiStep $Cfg $machine $n $s $stepWait)
     }
     Send-WtlEvent 'LAB_RUN_DONE' @('machine', $machine, 'steps', $n)
+    if ($done) { try { [System.IO.File]::WriteAllText($done, (Get-Date).ToString('o')) } catch { } }
     return 'done'
+}
+
+# C:\WTL\run\<run id>.done: written once a run's steps ran; $null for a run without an id.
+function Get-LabRunDoneFile($Run) {
+    $id = [string]$Run.id
+    if (-not $id -or $id -notmatch '^[A-Za-z0-9._-]+$') { return $null }
+    $dir = 'C:\WTL\run'
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    return (Join-Path $dir ($id + '.done'))
 }
 
 # Run one step on this machine. $S has: as_ (system|logon|user), user, password, path, args,

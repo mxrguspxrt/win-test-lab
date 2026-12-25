@@ -1,19 +1,19 @@
 /*
- * whereami.c - inside a lab machine: which lab, environment and machine is this? Checks that
- * the computer name and the step's variables agree, and (optionally) that they are what you
- * expect.
+ * whereami.c - inside a lab machine: which lab (an original or a thin copy) and machine is
+ * this? Checks that the computer name and the step's variables agree, and (optionally) that
+ * they are what you expect.
  *
  *   whereami.exe [--env NAME] [--id ID] [--machine KEY] [--hostname NAME] [--vars]
  *
  * Reads, and prints:
- *   - the computer name (the machine's hostname: its lab key, or the new name of a renamed
- *     environment's machine)
+ *   - the computer name (the machine's hostname: its lab key, or the new name a thin copy
+ *     gave it with wtl copy-thin --rename-machine)
  *   - with --vars: the step's WTL_ENVIRONMENT, WTL_ENVIRONMENT_ID, WTL_MACHINE, WTL_HOSTNAME,
  *     WTL_RUN_ID
  * and checks that the computer name is --hostname, and with --vars that every variable is set,
- * that the computer name is WTL_HOSTNAME, that WTL_RUN_ID ends in the id and that environment /
- * id / machine are --env / --id / --machine (an empty value skips that check). Ends with
- * "RESULT OK" (exit 0) or "RESULT FAIL: N problem(s)" (exit 1).
+ * that the computer name is WTL_HOSTNAME, that WTL_RUN_ID ends in the id and that the lab
+ * (WTL_ENVIRONMENT) / id / machine are --env / --id / --machine (an empty value skips that
+ * check). Ends with "RESULT OK" (exit 0) or "RESULT FAIL: N problem(s)" (exit 1).
  *
  * Build: examples/envs/build.sh (gcc-mingw-w64-x86-64; gcc-mingw-w64-i686 for Server 2003).
  * One .exe, no DLLs, no data files.
@@ -87,7 +87,7 @@ int main(int argc, char **argv)
         var("WTL_RUN_ID", run_id);
         printf("step variables  WTL_ENVIRONMENT=%s WTL_ENVIRONMENT_ID=%s WTL_MACHINE=%s WTL_HOSTNAME=%s WTL_RUN_ID=%s\n", env, id, machine,
                hostname, run_id);
-        /* the computer name is the machine's hostname (renamed for real in a renamed environment) */
+        /* the computer name is the machine's hostname (renamed for real in a renamed thin copy) */
         if (hostname[0] && _stricmp(host, hostname) != 0)
             problem("the computer name", host, hostname);
         /* the run id is <time>-<id> */
@@ -97,7 +97,7 @@ int main(int argc, char **argv)
 
         /* what the caller expects */
         if (want_env[0])
-            same("the environment", env, want_env);
+            same("the lab", env, want_env);
         if (want_id[0])
             same("the id", id, want_id);
         if (want_machine[0] && _stricmp(machine, want_machine) != 0)

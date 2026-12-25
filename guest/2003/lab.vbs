@@ -364,12 +364,22 @@ Sub RunLabStep(machine, n, s, timeoutS)
 End Sub
 
 Function InvokeLabSteps(cfg)
-  Dim run, steps, machine, defWait, i, s, stepWait, n, pe, k
+  Dim run, steps, machine, defWait, i, s, stepWait, n, pe, k, doneF, f
   Set run = cfg.Item("run")
   machine = JStr(cfg, "machine")
   steps = JArr(run, "steps")
   defWait = JInt(run, "wait", 60)
   SetLabMounts JArr(run, "mounts")
+  ' a run whose steps already ran (the machine rebooted, or was started again with the same
+  ' control disc): its mounts are set again, its steps do not run twice
+  doneF = LabRunDoneFile(run)
+  If doneF <> "" Then
+    If gFso.FileExists(doneF) Then
+      SendEvent "LAB_RUN_DONE", Array("machine", machine, "steps", 0), "the steps of this run already ran"
+      InvokeLabSteps = "done"
+      Exit Function
+    End If
+  End If
   ' the run's vars, in the environment of every step started here (the logged-on user's); the
   ' SYSTEM worker gets them with each request. (Set here, not with a common.vbs helper: an older
   ' 0 state has an older common.vbs baked in.)
@@ -389,7 +399,31 @@ Function InvokeLabSteps(cfg)
     RunLabStep machine, n, s, stepWait
   Next
   SendEvent "LAB_RUN_DONE", Array("machine", machine, "steps", n), ""
+  If doneF <> "" Then
+    On Error Resume Next
+    Set f = gFso.CreateTextFile(doneF, True)
+    f.WriteLine CStr(Now)
+    f.Close
+    On Error GoTo 0
+  End If
   InvokeLabSteps = "done"
+End Function
+
+' C:\WTL\run\<run id>.done: written once a run's steps ran; "" for a run without an id.
+Function LabRunDoneFile(run)
+  Dim id, re
+  LabRunDoneFile = ""
+  id = JStr(run, "id")
+  If id = "" Then Exit Function
+  Set re = New RegExp
+  re.Pattern = "^[A-Za-z0-9._-]+$"
+  If Not re.Test(id) Then Exit Function
+  If Not gFso.FolderExists("C:\WTL\run") Then
+    On Error Resume Next
+    gFso.CreateFolder "C:\WTL\run"
+    On Error GoTo 0
+  End If
+  LabRunDoneFile = "C:\WTL\run\" & id & ".done"
 End Function
 
 ' ---------------------------------------------------------------- renames

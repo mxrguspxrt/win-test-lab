@@ -148,7 +148,7 @@ fn dstring_osta(b: &[u8]) -> String {
         None => String::new(),
         Some(8) => b[1..].iter().map(|&c| c as char).collect(),
         Some(16) => {
-            let u: Vec<u16> = b[1..].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+            let u: Vec<u16> = b[1..].as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect();
             String::from_utf16_lossy(&u)
         }
         Some(254) | Some(255) => String::new(),
@@ -476,7 +476,7 @@ impl Iso9660 {
                 continue;
             }
             let mut name = if self.joliet {
-                let u: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+                let u: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect();
                 String::from_utf16_lossy(&u)
             } else {
                 raw.iter().map(|&c| c as char).collect()
@@ -568,13 +568,13 @@ impl Media {
         }
         let data = self.img.read_entry(&e, off, n);
         let txt = if data.starts_with(&[0xFF, 0xFE]) {
-            let u: Vec<u16> = data[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let u: Vec<u16> = data[2..].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
             String::from_utf16_lossy(&u)
         } else if data.starts_with(&[0xFE, 0xFF]) {
-            let u: Vec<u16> = data[2..].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+            let u: Vec<u16> = data[2..].as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect();
             String::from_utf16_lossy(&u)
         } else {
-            let u: Vec<u16> = data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let u: Vec<u16> = data.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
             String::from_utf16_lossy(&u)
         };
         Ok(txt.trim_end_matches('\0').trim().to_string())

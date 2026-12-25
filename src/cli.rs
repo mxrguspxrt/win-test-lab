@@ -2,17 +2,21 @@
 //! only this, so `cargo install wtl` and `cargo install win-test-lab` give the same program).
 //!
 //! ```text
-//! wtl run CONFIG              restore the lab to its 0 state, boot it, run the steps
-//! wtl up|restore|stop|status|prepare|rebuild LAB|CONFIG
-//! wtl up LAB --new            spawn an environment (a copy of the lab's 0 state)
-//! wtl exec LAB[/MACHINE] -- PROGRAM [ARGS]   run one command on a machine that is up
-//! wtl list | rm ENV           the labs and environments; delete an environment
+//! wtl build|rebuild|delete|start|stop|reset|save --lab NAME     a lab's saved state and its machines
+//! wtl copy-thin --lab NAME --name NEW    a copy that shares the original's saved disks
+//! wtl test --config FILE      run a run file's steps on its lab (reset first, or --throwaway)
+//! wtl exec --lab NAME --on MACHINE --run P [--args A]   one command on a running machine
+//! wtl set --lab NAME ...      a copy's note and expiry
+//! wtl list | status           the labs; one lab's machines
 //! wtl doctor | check-iso | home | init
-//! wtl build-image OS ...      install Windows into a base image (what `run` does for a
+//! wtl build-image --os OS ... install Windows into a base image (what `build` does for a
 //!                             missing one)
-//! wtl schema [DIR]            write the JSON Schema of the lab and run files
+//! wtl schema [--dir DIR]      write the JSON Schema of the lab and run files
 //! wtl tool mkiso|qmp|serialwait|outputs|lan-hub ...   the building blocks, for debugging
 //! ```
+//!
+//! The 0.8 forms (`run`, `up`, `restore`, `prepare`, `down`, `rm`, `ls`, positional
+//! arguments) still work and print the new form on stderr.
 
 use crate::{lab, lanhub, mkiso, outputs, qmp, schema, serialwait};
 use clap::{Parser, Subcommand};
@@ -21,7 +25,7 @@ use std::path::PathBuf;
 #[derive(Parser, Debug)]
 #[command(name = "wtl", version, about = "win-test-lab: test Windows software on real Windows in QEMU", after_help = lab::AFTER_HELP)]
 struct Cli {
-    /// use DIR as the home (where the ISOs, base images and 0 states are); same as WTL_HOME
+    /// use DIR as the home (where the ISOs, base images and labs are); same as WTL_HOME
     #[arg(long, global = true, value_name = "DIR")]
     home: Option<PathBuf>,
     #[command(subcommand)]
@@ -49,17 +53,32 @@ enum Tool {
 }
 
 /// Print a clap error / help and exit: help and --version exit 0; a usage error exits 2
-/// (64 for `wtl tool ...`, whose exit codes 1-4 mean other things).
+/// (64 for `wtl tool ...`, whose exit codes 1-4 mean other things; 125 for `wtl exec`, whose
+/// 1-124 are the program's own).
 fn usage_exit(e: clap::Error) -> ! {
     let _ = e.print();
-    let tool = std::env::args().skip(1).find(|a| !a.starts_with('-')).as_deref() == Some("tool");
     std::process::exit(if !e.use_stderr() {
         0
-    } else if tool {
-        64
     } else {
-        2
+        match subcommand(std::env::args().skip(1)).as_deref() {
+            Some("tool") => 64,
+            Some("exec") => 125,
+            _ => 2,
+        }
     })
+}
+
+/// The subcommand word of a command line: the first word that is not an option, skipping
+/// the value of `--home`.
+fn subcommand(mut args: impl Iterator<Item = String>) -> Option<String> {
+    while let Some(a) = args.next() {
+        if a == "--home" {
+            args.next();
+        } else if !a.starts_with('-') {
+            return Some(a);
+        }
+    }
+    None
 }
 
 /// Run a tool that reports problems as an error: print it (prefixed with NAME unless the
@@ -89,7 +108,13 @@ pub fn main() -> ! {
     let code = match &cli.cmd {
         Top::Lab(c) => lab::main(c),
         Top::BuildImage(a) => lab::build_main(a),
-        Top::Schema(a) => report("schema", schema::cli(a)),
+        Top::Schema(a) => match schema::cli(a) {
+            Err(e) if e.downcast_ref::<lab::Usage>().is_some() => {
+                eprintln!("wtl: {}", e);
+                2
+            }
+            r => report("schema", r),
+        },
         Top::Tool(Tool::Mkiso(a)) => report("mkiso", mkiso::cli(a)),
         Top::Tool(Tool::Qmp(a)) => qmp::cli(a),
         Top::Tool(Tool::Serialwait(a)) => serialwait::cli(a),
@@ -97,4 +122,15 @@ pub fn main() -> ! {
         Top::Tool(Tool::LanHub(a)) => report("lan-hub", lanhub::cli(a)),
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn subcommand_word() {
+        let w = |a: &[&str]| super::subcommand(a.iter().map(|s| s.to_string()));
+        assert_eq!(w(&["exec", "--lab", "x"]).as_deref(), Some("exec"));
+        assert_eq!(w(&["--home", "exec", "tool"]).as_deref(), Some("tool"));
+        assert_eq!(w(&["-q"]), None);
+    }
 }

@@ -6,6 +6,12 @@
 //! with the installer, waits for `BUILD_DONE` from guest/setup.ps1 and the guest's power-off,
 //! and renames `<name>.qcow2.partial` to `<name>.qcow2`.
 //!
+//! The new image's three files (`.qcow2`, `.vars.fd`, `.json`) are staged as `<file>.partial`
+//! and swapped in together under the image's exclusive lock ([`crate::lock::try_lock_image`]):
+//! `<name>.swap.json` says the staged set is complete ("ready": a swap that was refused, which
+//! the next `wtl build-image` swaps in without installing again) or being swapped in
+//! ("swapping": the next `wtl build-image` or `wtl build` on the image finishes it first).
+//!
 //! An ISO install ends generalized: setup.ps1 runs `sysprep /generalize /oobe` with the
 //! rendered guest/reseal.xml.tmpl before BUILD_DONE, so each machine booted from the image runs
 //! specialize + OOBE once and gets its own machine SID. One image per OS then serves a domain
@@ -15,6 +21,8 @@
 use crate::assets;
 use crate::home::Home;
 use crate::lab::{bound_vnc_display, pick_vnc_display, sock_path, write_file};
+use crate::layers::{self, Stamp};
+use crate::lock::{self, Lock, Mode};
 use crate::logx::{err, log, ok, warn};
 use crate::oslist::OsInfo;
 use crate::qemu::{self, Arch, Env, Opts};
@@ -22,6 +30,7 @@ use crate::qmp::{Addr, Qmp};
 use crate::serialwait::{Outcome, Wait};
 use crate::{mkiso, sys, util, vhd, winiso};
 use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -38,6 +47,13 @@ pub struct Build<'a> {
     pub iso: Option<PathBuf>,
     /// whole hours the install may take (Windows Update can take many)
     pub timeout_h: f64,
+    /// install again when the image exists; the new one replaces it at the end
+    pub replace: bool,
+    /// runs once the new image is installed, just before it replaces the old one (under the
+    /// image's exclusive lock); an error keeps the new install for a later swap
+    pub before_swap: &'a dyn Fn() -> Result<()>,
+    /// the command that swaps a kept install in (shown when the swap is refused)
+    pub again: String,
 }
 
 /// `<KEY> = <file>` from the home's images-list.conf for an OS key (path relative to the ISO
@@ -582,12 +598,62 @@ pub fn build(env: &Env, b: &Build, qmp_tcp: bool) -> Result<()> {
     log(&format!("=== building {} ({}, {}) -> {}.qcow2, computer {} ===", os.display, os.key, arch.as_str(), b.image, b.computer));
     env.check_tools(&[arch])?;
     std::fs::create_dir_all(&env.images_dir).with_context(|| format!("cannot create {}", env.images_dir.display()))?;
-    let fin = env.images_dir.join(format!("{}.qcow2", b.image));
-    if fin.is_file() {
+    let files = ImageFiles::new(&env.images_dir, b.image);
+    let state_dir = &env.home.state_dir;
+    // a swap a killed wtl left halfway is finished first
+    let mut finished = false;
+    if read_swap(&files).is_some_and(|j| j.state == SWAPPING) {
+        let _x = lock::try_lock_image(state_dir, b.image, Mode::Exclusive, "build-image")?;
+        finished = finish_swap(&files)?;
+    }
+    let fin = files.fin.clone();
+    if fin.is_file() && !b.replace {
         ok(&format!("{} already exists", fin.display()));
+        if read_swap(&files).is_some_and(|j| j.state == READY) {
+            log(&format!("a new install of it is ready ({}): {} swaps it in", files.partial.display(), b.again));
+        }
         return Ok(());
     }
-    let partial = env.images_dir.join(format!("{}.qcow2.partial", b.image));
+    // the swap just finished was this command's own, killed halfway (the same OS, updates and
+    // computer name): it is done, nothing is installed again
+    if finished {
+        let meta: serde_json::Value =
+            std::fs::read_to_string(&files.json).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        if same_options(&meta, b) {
+            ok(&format!(
+                "built {} (the swap of its new install that was interrupted is finished; nothing is installed again)",
+                fin.display()
+            ));
+            return Ok(());
+        }
+        log(&format!(
+            "the install just swapped into {} is for other options (--updates, --computer-name): installing again",
+            fin.display()
+        ));
+    }
+    // one build-image of an image at a time, for the rest of the run (the install and the swap):
+    // the staged set and the .partial being installed into are this run's alone
+    let _build = lock::try_lock_image_build(state_dir, b.image, "build-image")?;
+    // an earlier build-image of this image whose wtl was killed: its QEMU (in its own session)
+    // may still be installing into the .partial this run would delete
+    let old_pid = env.home.runs_dir.join(format!("build-{}", b.image)).join("qemu.pid");
+    if let Some(pid) = std::fs::read_to_string(&old_pid).ok().and_then(|t| t.trim().parse::<u32>().ok()) {
+        if sys::pid_alive(pid) && qemu_named(pid, &format!("wtl-build-{}", b.image)) {
+            bail!(
+                "an earlier install of {} is still running (QEMU pid {}, its wtl was stopped): end it first (kill {}), then run this again",
+                b.image,
+                pid,
+                pid
+            );
+        }
+    }
+    // a new install an earlier run kept (its swap was refused): swapped in, not installed again
+    if let Some(j) = ready_install(&files, b) {
+        log(&format!("a new install of {} is ready ({}): swapping it in (no new install)", b.image, files.partial.display()));
+        return swap_new(env, b, &files, j, Instant::now());
+    }
+    discard_staged(&files);
+    let partial = files.partial.clone();
     let disk_gb: u64 = os.min_disk_gb.parse().unwrap_or(60);
     let avail = util::free_gb(&env.images_dir);
     if avail.is_some_and(|g| g < 30) {
@@ -818,10 +884,11 @@ pub fn build(env: &Env, b: &Build, qmp_tcp: bool) -> Result<()> {
             stop_vm(pid, &addr);
         }
     }
-    std::fs::rename(&partial, &fin).with_context(|| format!("cannot rename {} to {}", partial.display(), fin.display()))?;
-    if let Some(v) = vars {
-        let keep = fin.with_extension("vars.fd");
-        std::fs::copy(&v, &keep).with_context(|| format!("cannot keep the UEFI vars as {}", keep.display()))?;
+    let _ = std::fs::remove_dir_all(run_dir.join("stage"));
+    // the new set, staged next to the old one: vars, metadata, the image (written out), then
+    // the marker that it is complete
+    if let Some(v) = &vars {
+        layers::copy_file(v, &files.vars_new).with_context(|| format!("cannot keep the UEFI vars as {}", files.vars_new.display()))?;
     }
     let meta = serde_json::json!({
         "os": os.key, "arch": arch.as_str(), "iso": image_source, "built_at": chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%z").to_string(),
@@ -831,15 +898,224 @@ pub fn build(env: &Env, b: &Build, qmp_tcp: bool) -> Result<()> {
         // a DC and its members); a VHD import is not
         "generalized": !os.is_vhd(),
     });
-    write_file(&env.images_dir.join(format!("{}.json", b.image)), serde_json::to_string_pretty(&meta)?)?;
-    let _ = std::fs::remove_dir_all(run_dir.join("stage"));
+    crate::envs::write_atomic(&files.json_new, serde_json::to_string_pretty(&meta)?.as_bytes())?;
+    layers::sync_file(&partial)?;
+    let j = SwapJournal {
+        state: READY.into(),
+        image: stamp_of(&partial)?,
+        vars: if vars.is_some() { Some(stamp_of(&files.vars_new)?) } else { None },
+        json: stamp_of(&files.json_new)?,
+    };
+    write_swap(&files, &j)?;
+    swap_new(env, b, &files, j, t0)
+}
+
+// ------------------------------------------------------------------ swapping a new image in
+
+const READY: &str = "ready";
+const SWAPPING: &str = "swapping";
+
+/// A base image's files in the images folder, and its new set staged next to them.
+struct ImageFiles {
+    dir: PathBuf,
+    fin: PathBuf,
+    vars: PathBuf,
+    json: PathBuf,
+    partial: PathBuf,
+    vars_new: PathBuf,
+    json_new: PathBuf,
+    swap: PathBuf,
+}
+
+impl ImageFiles {
+    fn new(images_dir: &Path, image: &str) -> ImageFiles {
+        let f = |ext: &str| images_dir.join(format!("{}.{}", image, ext));
+        ImageFiles {
+            dir: images_dir.to_path_buf(),
+            fin: f("qcow2"),
+            vars: f("vars.fd"),
+            json: f("json"),
+            partial: f("qcow2.partial"),
+            vars_new: f("vars.fd.partial"),
+            json_new: f("json.partial"),
+            swap: f("swap.json"),
+        }
+    }
+}
+
+/// `<image>.swap.json`: the staged set is complete ([`READY`]) or being swapped in
+/// ([`SWAPPING`]), and what each staged file is (a staged file that is gone must be the one in
+/// place). `vars` None: the new image has no UEFI variables (the old ones go).
+#[derive(Serialize, Deserialize, Clone)]
+struct SwapJournal {
+    state: String,
+    image: Stamp,
+    vars: Option<Stamp>,
+    json: Stamp,
+}
+
+fn stamp_of(p: &Path) -> Result<Stamp> {
+    layers::stamp(p).ok_or_else(|| anyhow!("cannot read {}", p.display()))
+}
+
+fn read_swap(f: &ImageFiles) -> Option<SwapJournal> {
+    serde_json::from_str(&std::fs::read_to_string(&f.swap).ok()?).ok()
+}
+
+fn write_swap(f: &ImageFiles, j: &SwapJournal) -> Result<()> {
+    crate::envs::write_atomic(&f.swap, serde_json::to_string_pretty(j)?.as_bytes())?;
+    layers::sync_dir(&f.dir);
+    Ok(())
+}
+
+/// The staged set when it is complete and what this build would install (same OS, updates and
+/// computer name); else None.
+fn ready_install(f: &ImageFiles, b: &Build) -> Option<SwapJournal> {
+    let j = read_swap(f).filter(|j| j.state == READY)?;
+    let complete = layers::is_stamped(&f.partial, &j.image)
+        && layers::is_stamped(&f.json_new, &j.json)
+        && j.vars.as_ref().is_none_or(|v| layers::is_stamped(&f.vars_new, v));
+    let meta: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&f.json_new).ok()?).ok()?;
+    let same = same_options(&meta, b);
+    if !complete || !same {
+        warn(&format!(
+            "the new install kept as {} is {}: installing again",
+            f.partial.display(),
+            if complete { "for other options (--updates, --computer-name)" } else { "incomplete" }
+        ));
+        return None;
+    }
+    Some(j)
+}
+
+/// Whether an image's metadata (`<image>.json`) is what build B would install: the same OS,
+/// updates and computer name.
+fn same_options(meta: &serde_json::Value, b: &Build) -> bool {
+    meta["os"] == b.os.key.as_str() && meta["updates"] == b.updates && meta["computer_name"] == b.computer
+}
+
+/// Delete a staged set that is not being swapped in (the caller holds the image's build-image
+/// lock, so it is no other run's).
+fn discard_staged(f: &ImageFiles) {
+    if read_swap(f).is_some_and(|j| j.state == SWAPPING) {
+        return;
+    }
+    for p in [&f.swap, &f.partial, &f.vars_new, &f.json_new] {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// Swap the staged set (marked [`READY`]) in: under the image's exclusive lock, after
+/// `before_swap`; when either fails the new install is kept for `b.again`.
+fn swap_new(env: &Env, b: &Build, f: &ImageFiles, mut j: SwapJournal, t0: Instant) -> Result<()> {
+    crate::labrun::ops::crash_point("image:ready");
+    crate::labrun::ops::wait_point("image:ready");
+    let kept = |e: anyhow::Error| {
+        anyhow!(
+            "{:#}. The new image was not swapped in: it is installed and kept as {} ({}). Once that is sorted out, {} swaps it in without installing again; deleting {} discards it",
+            e,
+            f.partial.display(),
+            if f.fin.is_file() { format!("{} is unchanged", f.fin.display()) } else { "no image is in place".to_string() },
+            b.again,
+            f.partial.display()
+        )
+    };
+    let lock: Lock = lock::try_lock_image(&env.home.state_dir, b.image, Mode::Exclusive, "build-image").map_err(kept)?;
+    (b.before_swap)().map_err(kept)?;
+    j.state = SWAPPING.into();
+    write_swap(f, &j)?;
+    crate::labrun::ops::crash_point("image:journal");
+    roll_forward(f, &j)?;
+    drop(lock);
     ok(&format!(
         "built {} ({}) in {} min",
-        fin.display(),
-        util::human_size(std::fs::metadata(&fin).map(|m| m.len()).unwrap_or(0)),
+        f.fin.display(),
+        util::human_size(std::fs::metadata(&f.fin).map(|m| m.len()).unwrap_or(0)),
         t0.elapsed().as_secs() / 60
     ));
     Ok(())
+}
+
+/// Finish the swap `<image>.swap.json` records (the caller holds the image's exclusive lock);
+/// true when there was one.
+fn finish_swap(f: &ImageFiles) -> Result<bool> {
+    let Some(j) = read_swap(f).filter(|j| j.state == SWAPPING) else { return Ok(false) };
+    warn(&format!("base image {}: finishing the swap of its new install that was interrupted", f.fin.display()));
+    roll_forward(f, &j)?;
+    Ok(true)
+}
+
+/// Put every staged file in place (the UEFI variables, the metadata, the image last), then
+/// delete the journal. Doing it again after a crash halfway is safe: a staged file that is
+/// gone must be the one in place, else nothing more is done and it fails.
+fn roll_forward(f: &ImageFiles, j: &SwapJournal) -> Result<()> {
+    // every staged file is there or in place already, before anything is moved
+    let mut set = vec![(&f.json_new, &f.json, &j.json), (&f.partial, &f.fin, &j.image)];
+    if let Some(v) = &j.vars {
+        set.push((&f.vars_new, &f.vars, v));
+    }
+    for (staged, target, st) in set {
+        if !staged.exists() && !layers::is_stamped(target, st) {
+            bail!(
+                "cannot finish swapping in the new image {}: {} is missing and {} is not it. Nothing was changed by this wtl; {} says what was being swapped in (deleting it and the image's .partial files keeps what is in place, and a wtl build-image --replace installs again)",
+                f.fin.display(),
+                staged.display(),
+                target.display(),
+                f.swap.display()
+            );
+        }
+    }
+    let place = |staged: &Path, target: &Path, at: &str| -> Result<()> {
+        if staged.exists() {
+            std::fs::rename(staged, target).with_context(|| format!("cannot rename {} to {}", staged.display(), target.display()))?;
+        }
+        crate::labrun::ops::crash_point(at);
+        Ok(())
+    };
+    match &j.vars {
+        Some(_) => place(&f.vars_new, &f.vars, "image:swapped-vars")?,
+        None => {
+            if f.vars.exists() {
+                std::fs::remove_file(&f.vars).with_context(|| format!("cannot delete {}", f.vars.display()))?;
+            }
+        }
+    }
+    place(&f.json_new, &f.json, "image:swapped-json")?;
+    place(&f.partial, &f.fin, "image:swapped-image")?;
+    layers::sync_dir(&f.dir);
+    std::fs::remove_file(&f.swap).with_context(|| format!("cannot delete {}", f.swap.display()))?;
+    layers::sync_dir(&f.dir);
+    Ok(())
+}
+
+/// The shared lock on base image IMAGE that `wtl build` holds while it makes a lab's disks on
+/// it (a `wtl build-image` cannot swap another image in under them). A swap that was
+/// interrupted is finished first: the image, its UEFI variables and its metadata are one set.
+pub fn lock_image_for_use(state_dir: &Path, images_dir: &Path, image: &str, cmd: &str) -> Result<Lock> {
+    let f = ImageFiles::new(images_dir, image);
+    let swapping = || read_swap(&f).is_some_and(|j| j.state == SWAPPING);
+    for _ in 0..3 {
+        if swapping() {
+            let _x = lock::try_lock_image(state_dir, image, Mode::Exclusive, cmd)?;
+            finish_swap(&f)?;
+        }
+        let s = lock::try_lock_image(state_dir, image, Mode::Shared, cmd)?;
+        if !swapping() {
+            return Ok(s);
+        }
+    }
+    bail!("base image {} is being replaced; try again when wtl build-image is done", f.fin.display())
+}
+
+/// Is process PID a QEMU started with `-name NAME`? Where the command line cannot be read
+/// (not Linux): when it is alive.
+fn qemu_named(pid: u32, name: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Ok(c) = std::fs::read(format!("/proc/{}/cmdline", pid)) {
+        return c.split(|&b| b == 0).any(|a| a == name.as_bytes());
+    }
+    let _ = (pid, name);
+    true
 }
 
 /// A failed build, with its exit code (2 error, 3 timeout).

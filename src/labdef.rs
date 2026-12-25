@@ -295,7 +295,10 @@ pub struct StepDef {
     /// that machine (its `logon` user, else Administrator). A step on the DC needs an `as`.
     #[serde(default, rename = "as")]
     pub as_: Option<String>,
-    /// The program to run: `.exe .bat .cmd .ps1 .msi`, e.g. `X:/setup.bat`.
+    /// The program to run: a path with a drive ending in `.exe .bat .cmd .ps1 .msi`, e.g.
+    /// `X:/setup.bat`; or a name without a folder: a `cmd` built-in (`dir`, `echo`, ...), else
+    /// a program on the guest's PATH (`ipconfig`, `whoami.exe`). A name needs Windows Server
+    /// 2012 R2 or newer.
     pub run: String,
     /// Command-line arguments.
     #[serde(default)]
@@ -939,8 +942,9 @@ impl RunDef {
             }
             mounts.push((up, host_resolve(host)));
         }
-        if mounts.len() > 3 {
-            bail!("{}: at most 3 mounts (the lab disc takes one of the 4 CD slots)", path);
+        // each machine's own limit (UEFI 4, BIOS 2, ...) is checked before it boots
+        if mounts.len() > 4 {
+            bail!("{}: at most 4 mounts (a UEFI machine has room for 4, a BIOS one for 2)", path);
         }
         let mounted: Vec<&str> = mounts.iter().map(|(l, _)| l.as_str()).collect();
 
@@ -984,25 +988,34 @@ impl RunDef {
                     }
                 }
             }
-            // what
+            // what: a path with a drive (a file on a mounted drive or C:), or a bare name (a
+            // `cmd` built-in, else a program on the guest's PATH; see run_kind)
             let run = s.run.replace('/', "\\");
-            let (letter, rest) = split_ref(&run)
-                .ok_or_else(|| anyhow::anyhow!("{}: step {}: run {:?} must start with a drive, e.g. X:\\setup.bat", path, n, s.run))?;
-            let up = letter.to_ascii_uppercase().to_string();
-            if up != "C" && !mounted.contains(&up.as_str()) {
-                bail!("{}: step {}: run {:?} uses drive {}: which is not mounted", path, n, s.run, up);
-            }
-            let lower = run.to_lowercase();
-            if !SCRIPT_EXT.iter().any(|e| lower.ends_with(e)) {
-                bail!("{}: step {}: run {:?} must end in .exe .bat .cmd .ps1 or .msi", path, n, s.run);
-            }
+            let path_norm = match run_kind(&s.run) {
+                RunKind::Path => {
+                    let (letter, rest) = split_ref(&run).expect("run_kind checked the drive");
+                    let up = letter.to_ascii_uppercase().to_string();
+                    if up != "C" && !mounted.contains(&up.as_str()) {
+                        bail!("{}: step {}: run {:?} uses drive {}: which is not mounted", path, n, s.run, up);
+                    }
+                    let lower = run.to_lowercase();
+                    if !SCRIPT_EXT.iter().any(|e| lower.ends_with(e)) {
+                        bail!("{}: step {}: run {:?} must end in .exe .bat .cmd .ps1 or .msi", path, n, s.run);
+                    }
+                    format!("{}:\\{}", up, rest.trim_start_matches('\\'))
+                }
+                RunKind::Builtin | RunKind::OnPath => s.run.clone(),
+                RunKind::Unc => {
+                    bail!("{}: step {}: run {:?}: a step runs a program from a drive the run mounts, not a share", path, n, s.run)
+                }
+                RunKind::Bad(why) => bail!("{}: step {}: run {:?} {}", path, n, s.run, why),
+            };
             let expect_exit = s.expect_exit.unwrap_or(0);
             if let Some(w) = s.wait {
                 if w <= 0 {
                     bail!("{}: step {}: wait must be a positive integer", path, n);
                 }
             }
-            let path_norm = format!("{}:\\{}", up, rest.trim_start_matches('\\'));
             steps.push(RunStep {
                 on,
                 as_,
@@ -1036,6 +1049,59 @@ fn parse_dhcp_range(machine: &str, range: &str, path: &str) -> Result<DhcpOpts> 
 /// Is a run file's `lab` value a path to a lab file (rather than a name in `labs/`)?
 pub fn lab_is_path(lab: &str) -> bool {
     lab.contains('/') || lab.contains('\\') || lab.ends_with(".json")
+}
+
+/// The `cmd.exe` built-in commands a step or `wtl exec` may run by name. As in `cmd`, they win
+/// over a program of the same name on the PATH. guest/lab.ps1 has the same list.
+pub const CMD_BUILTINS: [&str; 33] = [
+    "assoc", "call", "cd", "chdir", "cls", "copy", "date", "del", "dir", "echo", "erase", "for", "ftype", "if", "md", "mkdir", "mklink",
+    "move", "path", "popd", "pushd", "rd", "ren", "rename", "rmdir", "set", "start", "time", "title", "type", "ver", "verify", "vol",
+];
+
+/// What a step's `run` (or `wtl exec --run`) names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunKind {
+    /// a path with a drive: `X:/setup.bat`, `C:\Windows\System32\ipconfig.exe`
+    Path,
+    /// a `cmd` built-in ([`CMD_BUILTINS`]): `dir`, `echo`
+    Builtin,
+    /// any other bare name, looked up on the guest's PATH: `ipconfig`, `whoami.exe`
+    OnPath,
+    /// a UNC path `\\server\share\a.bat`: `wtl exec` only (a share another lab machine
+    /// serves, such as the DC's NETLOGON); a step's program is on a drive the run mounts
+    Unc,
+    /// not usable; the reason, to follow the quoted value in an error message
+    Bad(&'static str),
+}
+
+/// Classify a step's `run`. Only a path may have a folder in it: `sub\a.bat` or `.\a.exe` has
+/// no drive to resolve against.
+pub fn run_kind(run: &str) -> RunKind {
+    if split_ref(run).is_some() {
+        return RunKind::Path;
+    }
+    let unc = run.replace('/', "\\");
+    if let Some(rest) = unc.strip_prefix("\\\\") {
+        let mut parts = rest.split('\\');
+        return match (parts.next(), parts.next(), parts.next()) {
+            (Some(srv), Some(share), Some(file)) if !srv.is_empty() && !share.is_empty() && !file.is_empty() => RunKind::Unc,
+            _ => RunKind::Bad("is not a UNC path \\\\server\\share\\program"),
+        };
+    }
+    if run.is_empty() {
+        return RunKind::Bad("is empty");
+    }
+    if run.chars().any(|c| c.is_whitespace() || c.is_control() || "\"<>|*?%&^".contains(c)) {
+        return RunKind::Bad("must be one program name: put its arguments in \"args\"");
+    }
+    if run.contains(['\\', '/', ':']) {
+        return RunKind::Bad("must be a path with a drive (X:/setup.bat) or a program name without a folder (ipconfig)");
+    }
+    if CMD_BUILTINS.iter().any(|b| b.eq_ignore_ascii_case(run)) {
+        RunKind::Builtin
+    } else {
+        RunKind::OnPath
+    }
 }
 
 /// `^([A-Za-z]):[\\/](.*)$` -> (letter, rest-with-backslashes)
@@ -1308,6 +1374,53 @@ mod tests {
         let msi =
             run_against(SCHOOL, r#"{"lab":"school","mount":{"X":"./a"},"steps":[{"on":"CL1","as":"system","run":"X:/a.msi"}]}"#).unwrap();
         assert_eq!(msi.steps[0].run, "X:\\a.msi");
+    }
+
+    /// Bug 3: a step may run a cmd built-in or a program on the PATH, no drive needed.
+    #[test]
+    fn run_accepts_builtins_and_path_programs() {
+        let step = |run: &str| {
+            run_against(SCHOOL, &format!(r#"{{"lab":"school","steps":[{{"on":"CL1","as":"system","run":{:?},"args":"/all"}}]}}"#, run))
+        };
+        for (run, kind) in [
+            ("ipconfig", RunKind::OnPath),
+            ("whoami.exe", RunKind::OnPath),
+            ("x", RunKind::OnPath),
+            ("notepad++", RunKind::OnPath),
+            ("dir", RunKind::Builtin),
+            ("DIR", RunKind::Builtin),
+            ("Echo", RunKind::Builtin),
+            ("cd", RunKind::Builtin),
+            ("dir.exe", RunKind::OnPath),
+            ("C:/Windows/System32/ipconfig.exe", RunKind::Path),
+        ] {
+            assert_eq!(run_kind(run), kind, "{}", run);
+            let r = step(run).unwrap_or_else(|e| panic!("{}: {:#}", run, e));
+            if kind != RunKind::Path {
+                // passed on as written: the guest resolves it
+                assert_eq!(r.steps[0].run, run);
+            }
+            assert_eq!(r.steps[0].args.as_deref(), Some("/all"));
+        }
+        assert_eq!(step("C:/Windows/System32/ipconfig.exe").unwrap().steps[0].run, "C:\\Windows\\System32\\ipconfig.exe");
+        for (run, why) in [
+            ("", "is empty"),
+            ("sub/a.bat", "without a folder"),
+            ("sub\\a.bat", "without a folder"),
+            (".\\a.exe", "without a folder"),
+            ("\\\\srv\\share\\a.exe", "not a share"),
+            ("\\\\srv\\a.exe", "is not a UNC path"),
+            ("X:a.bat", "without a folder"),
+            ("ipconfig /all", "in \"args\""),
+            ("\"ipconfig\"", "in \"args\""),
+            ("a&b", "in \"args\""),
+            ("%COMSPEC%", "in \"args\""),
+        ] {
+            let e = format!("{:#}", step(run).unwrap_err());
+            assert!(e.contains(why), "{:?}: {}", run, e);
+        }
+        // a drive path still needs a known extension and a mounted drive
+        assert!(format!("{:#}", step("C:/Windows/System32/ipconfig").unwrap_err()).contains("must end in"));
     }
 
     /// Every lab in labs/ and every example run in examples/configs/ loads and resolves.

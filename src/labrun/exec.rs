@@ -14,9 +14,8 @@
 //! `<state>/<machine>.exec.json` ([`ExecState`]) says which disc is in the exec drive and in
 //! each mounted drive, and the host folder behind each.
 
-use super::{EnvTarget, Exit, MultiLab, RunOpts, Vm};
+use super::{Exit, MultiLab, Vm};
 use crate::lab::{read_trim, write_file};
-use crate::labdef::Lab;
 use crate::logx::{err, log, ok, warn};
 use crate::outputs::{self, Event};
 use crate::qemu::Arch;
@@ -35,7 +34,8 @@ pub struct ExecReq {
     /// "system", "logon" or a lab user (None: logon, the machine's logged-on user)
     pub as_: Option<String>,
     pub program: String,
-    pub args: Vec<String>,
+    /// its arguments: one command line, given to the program as it is (as a step's `args`)
+    pub args: String,
     /// seconds the command may run before it is stopped
     pub timeout: i64,
     /// refresh the mounted drives from their host folders first
@@ -127,7 +127,7 @@ fn file_name(p: &str) -> &str {
 }
 
 /// One argument on a Windows command line (the rules of CommandLineToArgvW).
-fn win_quote(a: &str) -> String {
+pub fn win_quote(a: &str) -> String {
     if !a.is_empty() && !a.contains([' ', '\t', '"']) {
         return a.to_string();
     }
@@ -216,6 +216,68 @@ impl Tail {
     }
 }
 
+/// `runs/exec/<id>/` of one `wtl exec`: its output as it arrives, and `result.json` (written
+/// when dropped: `status` "error" when the command's end was never seen).
+struct ExecRecord {
+    dir: PathBuf,
+    out: Option<std::fs::File>,
+    err: Option<std::fs::File>,
+    result: Value,
+}
+
+impl ExecRecord {
+    fn new(dir: PathBuf, id: &str, machine: &str, who: &str, program: &str, args: &str) -> ExecRecord {
+        let _ = std::fs::create_dir_all(&dir);
+        let open = |n: &str| std::fs::File::create(dir.join(n)).ok();
+        ExecRecord {
+            out: open("stdout.txt"),
+            err: open("stderr.txt"),
+            result: json!({
+                "id": id,
+                "machine": machine,
+                "as": who,
+                "program": program,
+                "args": args,
+                "started_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                "status": "error",
+                "exit": Value::Null,
+                "exit_code": Value::Null,
+                "wtl_exit": EXIT_ERROR,
+                "secs": Value::Null,
+            }),
+            dir,
+        }
+    }
+
+    /// The command ended: the guest's `exit=` (a number, "timeout", "launchfail", ...), the exit
+    /// code `wtl exec` gives, and how long it ran.
+    fn finish(&mut self, exit: &str, code: i32, secs: Option<f64>) {
+        let real = exit.parse::<i64>().ok();
+        self.result["status"] = Value::from(match (exit, real) {
+            (_, Some(0)) => "ok",
+            (_, Some(_)) => "failed",
+            ("timeout", _) => "timeout",
+            ("cancelled", _) => "cancelled",
+            ("launchfail", _) => "launchfail",
+            _ => "error",
+        });
+        self.result["exit"] = Value::from(exit);
+        self.result["exit_code"] = real.map(Value::from).unwrap_or(Value::Null);
+        self.result["wtl_exit"] = Value::from(code);
+        self.result["secs"] = secs.map(Value::from).unwrap_or(Value::Null);
+    }
+}
+
+impl Drop for ExecRecord {
+    fn drop(&mut self) {
+        self.out = None;
+        self.err = None;
+        if let Ok(j) = serde_json::to_string_pretty(&self.result) {
+            let _ = write_file(&self.dir.join("result.json"), format!("{}\n", j));
+        }
+    }
+}
+
 /// `<machine>.exec.lock`: one `wtl exec` at a time per machine (the exec drive holds one
 /// request). Removed when dropped.
 struct Lock(PathBuf);
@@ -235,22 +297,6 @@ impl Lock {
 impl Drop for Lock {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-/// `wtl exec`: run `x` on the machine `opts.machine` (or the lab's only machine) of a lab or
-/// environment that is up; returns the exit code (the command's own, or one of the EXIT_*).
-pub fn run_exec(lab_file: &Path, lab: Lab, opts: &RunOpts, env: Option<EnvTarget>, x: &ExecReq) -> i32 {
-    let r = MultiLab::new("exec", lab_file, None, None, lab, opts, env).and_then(|mut l| l.exec(x));
-    match r {
-        Ok(code) => code,
-        Err(e) => match e.downcast_ref::<Exit>() {
-            Some(Exit(code)) => *code,
-            None => {
-                err(&format!("{:#}", e));
-                EXIT_ERROR
-            }
-        },
     }
 }
 
@@ -342,11 +388,15 @@ impl MultiLab {
     /// still running a run's steps sends it when they are done.
     fn wait_exec_ready(&self, vm: &str, serial: &Path) -> Result<()> {
         let mut ready = false;
+        // the lab script's failure since the last logon: the machine still takes commands
+        // right after it (lab.ps1 stays for a look), or it never will (an older guest)
+        let mut failed: Option<String> = None;
         if let Ok(data) = std::fs::read(serial) {
             for line in data.split(|&b| b == b'\n') {
-                match outputs::parse_event(&String::from_utf8_lossy(line)).map(|e| e.name) {
-                    Some(n) if n == "AGENT_START" => ready = false,
-                    Some(n) if n == "LAB_EXEC_READY" => ready = true,
+                match outputs::parse_event(&String::from_utf8_lossy(line)) {
+                    Some(e) if e.name == "AGENT_START" => (ready, failed) = (false, None),
+                    Some(e) if e.name == "LAB_EXEC_READY" => ready = true,
+                    Some(e) if e.name == "LAB_FAIL" => failed = Some(e.text),
                     _ => {}
                 }
             }
@@ -354,15 +404,28 @@ impl MultiLab {
         if ready {
             return Ok(());
         }
-        log(&format!("waiting for {} to take commands (it is still starting or running its steps)", vm));
+        let grace = Duration::from_secs(60 * self.slow(vm) as u64);
+        let mut fail_by = failed.as_ref().map(|_| Instant::now() + grace);
+        if failed.is_none() {
+            log(&format!("waiting for {} to take commands (it is still starting or running its steps)", vm));
+        }
         let mut tail = Tail::at_end(serial);
         let until = Instant::now() + Duration::from_secs(1800 * self.slow(vm) as u64);
         while Instant::now() < until {
             for e in tail.events() {
                 match e.name.as_str() {
                     "LAB_EXEC_READY" => return Ok(()),
-                    "LAB_FAIL" => bail!("{}: the lab script failed: {}", vm, e.text),
+                    "AGENT_START" => (failed, fail_by) = (None, None),
+                    "LAB_FAIL" => {
+                        failed = Some(e.text.clone());
+                        fail_by = Some(Instant::now() + grace);
+                    }
                     _ => {}
+                }
+            }
+            if let (Some(t), Some(msg)) = (fail_by, &failed) {
+                if Instant::now() >= t {
+                    bail!("{}: the lab script failed and the machine takes no commands: {}", vm, msg);
                 }
             }
             if sys::interrupted() {
@@ -410,11 +473,10 @@ impl MultiLab {
         match self.vms.as_slice() {
             [v] => Ok(v.name.clone()),
             vs => bail!(
-                "{} has {} machines: name one, e.g. wtl exec {}/{} -- ...",
+                "{} has {} machines: name one with --on ({})",
                 self.name,
                 vs.len(),
-                self.arg,
-                vs.first().map(|v| v.name.as_str()).unwrap_or("MACHINE")
+                vs.iter().map(|v| v.name.as_str()).collect::<Vec<_>>().join(" ")
             ),
         }
     }
@@ -438,31 +500,31 @@ impl MultiLab {
         })
     }
 
-    /// `wtl exec`: see the module docs.
-    fn exec(&mut self, x: &ExecReq) -> Result<i32> {
-        if let Some(f) = &self.envf {
-            if !f.usable() {
-                bail!("environment {}'s rename did not finish (wtl rebuild {} renames it again)", self.name, self.name);
-            }
-        }
+    /// `wtl exec`: see the module docs. The command's output and exit code are also kept in
+    /// `runs/exec/<id>/` (stdout.txt, stderr.txt, result.json).
+    pub(super) fn exec(&mut self, x: &ExecReq) -> Result<i32> {
         let name = self.exec_machine()?;
         let vm = self.vm(&name);
         if vm.os.is_vhd() {
             bail!("{}: wtl exec needs Windows Server 2012 R2 or newer ({} has no exec drive)", name, vm.os.display);
         }
         if x.timeout <= 0 {
-            bail!("--timeout must be a positive number of seconds");
+            bail!("--timeout must be more than 0");
+        }
+        if let crate::labdef::RunKind::Bad(why) = crate::labdef::run_kind(&x.program) {
+            bail!("program {:?} {}", x.program, why);
         }
         let (as_, user, password) = self.exec_identity(vm, x.as_.as_deref())?;
-        if self.vm_pid(&name).is_none() {
-            bail!("{} is not running (wtl up {}, or wtl run CONFIG, starts it)", name, self.arg);
+        if !self.machine_running(&name) {
+            bail!("{} is not running (wtl start --lab {} starts it)", name, self.arg);
         }
         let sf = self.st(&state_file(&name));
         let mut state: ExecState = match std::fs::read_to_string(&sf) {
             Ok(t) => serde_json::from_str(&t).with_context(|| format!("bad {}", sf.display()))?,
             Err(_) => bail!(
-                "{} has no exec drive: it was started by an older wtl, or had no CD-ROM slot left (wtl restore {}, then wtl up or wtl run again)",
+                "{} has no exec drive: it was started by an older wtl, or had no CD-ROM slot left (wtl stop --lab {}, then wtl start --lab {})",
                 name,
+                self.arg,
                 self.arg
             ),
         };
@@ -481,8 +543,7 @@ impl MultiLab {
             }
         }
         let path = guest_path(&x.program);
-        let args: Vec<String> = x.args.iter().map(|a| win_quote(a)).collect();
-        let args = args.join(" ");
+        let args = x.args.clone();
         let mut env = self.run_vars.iter().map(|v| (v.name.clone(), v.value.clone())).collect::<IndexMap<_, _>>();
         env.extend(self.instance_env(vm));
         env.shift_remove("WTL_RUN_ID");
@@ -500,6 +561,7 @@ impl MultiLab {
         let who = if as_ == "user" { user.clone() } else { as_.clone() };
         let shown = if args.is_empty() { path.clone() } else { format!("{} {}", path, args) };
 
+        let mut rec = ExecRecord::new(self.exec_results_dir(&id), &id, &name, &who, &path, &args);
         let mut tail = Tail::at_end(&serial);
         let disc = self.exec_disc(&name, &id, &req)?;
         self.change_disc(&name, &state.drive, &disc)?;
@@ -521,14 +583,17 @@ impl MultiLab {
                 match e.name.as_str() {
                     "LAB_EXEC_START" => started = Some(Instant::now()),
                     "OUTPUT" => {
-                        let to: &mut dyn Write = match e.get("stream") {
-                            Some(s) if s == sout => &mut stdout,
-                            Some(s) if s == serr => &mut stderr,
+                        let (to, keep): (&mut dyn Write, &mut Option<std::fs::File>) = match e.get("stream") {
+                            Some(s) if s == sout => (&mut stdout, &mut rec.out),
+                            Some(s) if s == serr => (&mut stderr, &mut rec.err),
                             _ => continue,
                         };
                         if let Some(b) = outputs::decode_chunk(&e.text) {
                             let _ = to.write_all(&b);
                             let _ = to.flush();
+                            if let Some(f) = keep.as_mut() {
+                                let _ = f.write_all(&b);
+                            }
                         }
                     }
                     "OUTPUT_END"
@@ -560,6 +625,9 @@ impl MultiLab {
                         } else {
                             err(&line);
                         }
+                        rec.finish(&exit, code, secs.parse().ok());
+                        drop(rec);
+                        self.prune_exec_results();
                         return Ok(code);
                     }
                     "AGENT_START" | "LAB_FAIL" if e.get("id").is_none() => {
@@ -585,6 +653,7 @@ impl MultiLab {
             if let Some(t) = cancel_at {
                 if sys::interrupted() || t.elapsed() > Duration::from_secs(30 * slow) {
                     warn(&format!("{}: left the command running in the guest", name));
+                    rec.finish("cancelled", EXIT_CANCELLED, None);
                     return Ok(EXIT_CANCELLED);
                 }
             }
