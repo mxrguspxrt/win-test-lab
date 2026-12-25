@@ -1,9 +1,9 @@
 [package]
 name = "win-test-lab"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
-rust-version = "1.87"
-description = "Test Windows software on real Windows in QEMU: unattended installs, Active Directory labs, a frozen 0 state, one command per run"
+rust-version = "1.89"
+description = "Test Windows software on real Windows in QEMU: unattended installs, Active Directory labs, saved states and thin copies, one command per test"
 license = "MIT"
 repository = "https://github.com/mxrguspxrt/win-test-lab"
 homepage = "https://github.com/mxrguspxrt/win-test-lab"
