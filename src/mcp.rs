@@ -8,7 +8,7 @@
 //! * legacy (2024-11-05 .. 2025-11-25): `initialize` first, then the version in the
 //!   `MCP-Protocol-Version` header (assumed 2025-03-26 without one).
 //!
-//! Each tool that runs a `wtl` command starts a job (a child `wtl` process, see [`jobs`]) and
+//! Each tool that runs a `wtl` command starts a job (a child `wtl` process, see `jobs`) and
 //! waits for it up to the call's `wait` seconds; a job that is still running is answered with
 //! its id, and `job_status` waits for it again. There is no authentication: anything that
 //! can connect may use every tool, which is why only this host's loopback addresses may
