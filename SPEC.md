@@ -796,7 +796,10 @@ which does what that user cannot: assign mount discs their drive letters, run `s
 steps and steps as another user. They talk through files: `C:\WTL\svc\<id>.req.json`
 (`{"action":"run","path":..,"args":..,"cwd":..,"timeout":..,"out":..,"err":..,"env":{..}}`) ->
 `C:\WTL\svc\<id>.res.json` (`{"ok":true,"exit":N,"secs":S}`, `{"ok":true,"timed_out":true}`,
-`{"ok":true,"running":true}` or `{"ok":false,"error":"..."}`). Step output is captured to
+`{"ok":true,"running":true}` or `{"ok":false,"error":"..."}`). Each is written as
+`<name>.tmp` and renamed, because the other side takes a file the moment it has its name; the
+worker of a lab built by wtl 0.9.0 or older writes its answer in place, so `lab.ps1` reads an
+answer it cannot open or parse again for up to 5 s. Step output is captured to
 `C:\WTL\run\stepN.out/err` and sent over serial by the agent's session. A drive letter is
 asked with `{"action":"mount","letter":"X","reserved":"XYF"}` (`reserved`: every letter of the
 run's mounts) -> `{"ok":true,"letter":"X:"}`: the disc labelled `WTL<LETTER>` gets that letter

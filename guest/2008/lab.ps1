@@ -379,6 +379,26 @@ $script:LabSlow = 1
 $SvcStartS = 900
 $script:SvcAnswered = $false
 
+# How long an answer may take to be whole once its file is there (see Read-SvcResult).
+$SvcReadS = 5
+
+# The worker's answer, its file deleted. The worker of a lab built by wtl 0.9.0 or older writes it
+# in place, so it may still be open or half there: read again until it is whole.
+function Read-SvcResult([string]$ResPath) {
+    $until = [DateTime]::Now.AddSeconds($SvcReadS * $script:LabSlow)
+    while ($true) {
+        try {
+            $res = ConvertFrom-WtlJson ([System.IO.File]::ReadAllText($ResPath))
+            break
+        } catch {
+            if ([DateTime]::Now -ge $until) { throw "the privileged worker's answer could not be read: $($_.Exception.Message)" }
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    try { Remove-Item -LiteralPath $ResPath -Force } catch { }
+    return $res
+}
+
 function Invoke-SvcRequest($Req, [int]$TimeoutS = 120) {
     $TimeoutS = $TimeoutS * $script:LabSlow
     if (-not $script:SvcAnswered) { $TimeoutS = [Math]::Max($TimeoutS, $SvcStartS * $script:LabSlow) }
@@ -400,9 +420,7 @@ function Invoke-SvcRequest($Req, [int]$TimeoutS = 120) {
         }
         Start-Sleep -Milliseconds 300
     }
-    Start-Sleep -Milliseconds 100
-    $res = ConvertFrom-WtlJson ([System.IO.File]::ReadAllText($resPath))
-    try { Remove-Item -LiteralPath $resPath -Force } catch { }
+    $res = Read-SvcResult $resPath
     if (-not $script:SvcAnswered -and $told) {
         Send-LabPhase ('the SYSTEM worker answered after {0:N0}s' -f ([DateTime]::Now - $start).TotalSeconds)
     }

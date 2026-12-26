@@ -2,7 +2,8 @@
 # tests/all.sh - run every win-test-lab test that needs no VM / no Windows.
 #   tests/all.sh
 # Covers: `wtl` (cargo test: unit tests and the fake-QEMU lab suite), clippy and fmt,
-# PowerShell lint of the guest scripts, and the labs and example run configs. Exit 0 = all green.
+# PowerShell lint of the guest scripts, their request files (with pwsh), and the labs and example
+# run configs. Exit 0 = all green.
 set -uo pipefail
 TESTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$TESTS/.." && pwd)"
@@ -26,6 +27,13 @@ if command -v python3 >/dev/null; then
     if python3 tests/ps_lint.py; then :; else rc=1; fi
 else
     echo "SKIP python3 not found"
+fi
+
+step "requests to the SYSTEM worker and its answers (tests/svc_queue.ps1)"
+if command -v pwsh >/dev/null; then
+    if pwsh -NoProfile -File tests/svc_queue.ps1; then :; else rc=1; fi
+else
+    echo "SKIP pwsh not found"
 fi
 
 step "VBScript lint (guest/2003/*.vbs)"

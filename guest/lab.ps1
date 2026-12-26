@@ -773,6 +773,33 @@ $script:LabSlow = 1
 $SvcStartS = 900
 $script:SvcAnswered = $false
 
+# How long an answer may take to be whole once its file is there (see Read-SvcResult).
+$SvcReadS = 5
+
+# Written under another name and renamed: the worker takes what it finds as *.req.json at once.
+function Write-SvcRequest([string]$ReqPath, $Req) {
+    [System.IO.File]::WriteAllText($ReqPath + '.tmp', ($Req | ConvertTo-Json -Compress))
+    [System.IO.File]::Move($ReqPath + '.tmp', $ReqPath)
+}
+
+# The worker's answer, its file deleted. The worker of a lab built by wtl 0.9.0 or older writes it
+# in place, so it may still be open or half there: read again until it is whole.
+function Read-SvcResult([string]$ResPath) {
+    $until = [DateTime]::Now.AddSeconds($SvcReadS * $script:LabSlow)
+    while ($true) {
+        try {
+            $res = [System.IO.File]::ReadAllText($ResPath) | ConvertFrom-Json
+            if ($res -eq $null) { throw 'it is empty' }
+            break
+        } catch {
+            if ([DateTime]::Now -ge $until) { throw "the privileged worker's answer could not be read: $($_.Exception.Message)" }
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    try { Remove-Item -LiteralPath $ResPath -Force } catch { }
+    return $res
+}
+
 function Invoke-SvcRequest($Req, [int]$TimeoutS = 120) {
     $TimeoutS = $TimeoutS * $script:LabSlow
     if (-not $script:SvcAnswered) { $TimeoutS = [Math]::Max($TimeoutS, $SvcStartS * $script:LabSlow) }
@@ -780,7 +807,7 @@ function Invoke-SvcRequest($Req, [int]$TimeoutS = 120) {
     $id = [Guid]::NewGuid().ToString('N')
     $reqPath = Join-Path $SvcDir ($id + '.req.json')
     $resPath = Join-Path $SvcDir ($id + '.res.json')
-    [System.IO.File]::WriteAllText($reqPath, ($Req | ConvertTo-Json -Compress))
+    Write-SvcRequest $reqPath $Req
     $start = [DateTime]::Now
     $deadline = $start.AddSeconds($TimeoutS)
     $told = $false
@@ -792,9 +819,7 @@ function Invoke-SvcRequest($Req, [int]$TimeoutS = 120) {
         }
         Start-Sleep -Milliseconds 300
     }
-    Start-Sleep -Milliseconds 100
-    $res = [System.IO.File]::ReadAllText($resPath) | ConvertFrom-Json
-    try { Remove-Item -LiteralPath $resPath -Force } catch { }
+    $res = Read-SvcResult $resPath
     if (-not $script:SvcAnswered -and $told) {
         Send-LabPhase ('the SYSTEM worker answered after {0:N0}s' -f ([DateTime]::Now - $start).TotalSeconds)
     }
@@ -1233,7 +1258,7 @@ function Invoke-LabExec($Cfg, $Req) {
             if (-not (Test-Path $SvcDir)) { New-Item -ItemType Directory -Path $SvcDir -Force | Out-Null }
             $sid = [Guid]::NewGuid().ToString('N')
             $resPath = Join-Path $SvcDir ($sid + '.res.json')
-            [System.IO.File]::WriteAllText((Join-Path $SvcDir ($sid + '.req.json')), ($req | ConvertTo-Json -Compress))
+            Write-SvcRequest (Join-Path $SvcDir ($sid + '.req.json')) $req
         }
         $deadline = $t0.AddSeconds([Math]::Max(5, $timeout))
         $svcDeadline = $deadline.AddSeconds(120 * $script:LabSlow)
@@ -1242,9 +1267,7 @@ function Invoke-LabExec($Cfg, $Req) {
         while ($true) {
             if ($proc -ne $null -and $proc.HasExited) { $exit = [string](Get-ExitCodeSafe $proc); break }
             if ($resPath -ne $null -and (Test-Path -LiteralPath $resPath)) {
-                Start-Sleep -Milliseconds 100
-                $res = [System.IO.File]::ReadAllText($resPath) | ConvertFrom-Json
-                try { Remove-Item -LiteralPath $resPath -Force } catch { }
+                $res = Read-SvcResult $resPath
                 if (-not $res.ok) { $exit = 'launchfail'; $note = [string]$res.error }
                 elseif ($res.timed_out) { $exit = 'timeout' }
                 elseif ($cancelled) { $exit = 'cancelled' }

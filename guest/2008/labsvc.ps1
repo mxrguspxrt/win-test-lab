@@ -440,7 +440,12 @@ function Invoke-Request($ReqPath) {
         $res = @{ ok = $false; error = $_.Exception.Message }
     }
     $resPath = $ReqPath -replace '\.req\.json$', '.res.json'
-    try { [System.IO.File]::WriteAllText($resPath, (ConvertTo-WtlJson $res)) } catch { Write-SvcLog "write result failed: $($_.Exception.Message)" }
+    try {
+        # written under another name and renamed: lab.ps1 never reads half an answer
+        [System.IO.File]::WriteAllText($resPath + '.tmp', (ConvertTo-WtlJson $res))
+        [System.IO.File]::Delete($resPath)
+        [System.IO.File]::Move($resPath + '.tmp', $resPath)
+    } catch { Write-SvcLog "write result failed: $($_.Exception.Message)" }
     try { Remove-Item -LiteralPath $ReqPath -Force } catch { }
     Write-SvcLog "handled $(Split-Path -Leaf $ReqPath) -> ok=$($res.ok)"
 }
