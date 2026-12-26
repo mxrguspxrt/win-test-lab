@@ -2,6 +2,8 @@
 #
 #   pwsh -NoProfile -File tests/svc_queue.ps1 [ROOT]     (ROOT: a checkout, default this one)
 #
+# It also runs in Windows PowerShell on a lab machine, with guest/ and this file on a mounted folder.
+#
 # Runs the guest scripts' own functions and the worker's own loop, for guest/ and guest/2008/, in a
 # temp folder in place of C:\WTL. Only what needs Windows (starting a program, COM1) is replaced, and
 # the waits are cut to 1 ms. The large requests and answers take long enough to write that a reader
@@ -13,7 +15,7 @@ $ErrorActionPreference = 'Stop'
 $script:Bad = 0
 $Tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('wtl-svcq-' + [Guid]::NewGuid().ToString('N'))
 $SvcDir = "$Tmp/svc"
-$Large = 'x' * 8000000
+$Large = 'x' * 1500000   # Windows PowerShell reads no JSON over 2 MB
 
 function Test-That([string]$What, [bool]$Ok, [string]$Why = '') {
     if ($Ok) { Write-Host "ok   $What" } else { Write-Host "FAIL $What - $Why"; $script:Bad++ }
@@ -51,8 +53,9 @@ while ($true) {
         try { if (([System.IO.File]::ReadAllText($r.FullName) | ConvertFrom-Json).action -ne 'run') { $why = 'an empty request' } } catch { $why = $_.Exception.Message }
         $res = $r.FullName -replace '\.req\.json$', '.res.json'
         [System.IO.File]::WriteAllText("$res.tmp", (@{ ok = ($why -eq ''); exit = 7; error = "met half a request: $why" } | ConvertTo-Json -Compress))
+        # Windows deletes no open file: a request met half written goes once its writer is done
+        while (Test-Path -LiteralPath $r.FullName) { try { [System.IO.File]::Delete($r.FullName) } catch { Start-Sleep -Milliseconds 1 } }
         [System.IO.File]::Move("$res.tmp", $res)
-        Remove-Item -LiteralPath $r.FullName -Force
     }
 }
 '@
@@ -112,13 +115,25 @@ function Test-Queue([string]$Os) {
     Stop-Aside $worker
 
     $worker = Start-Aside $labsvc
-    $wrong = @(foreach ($n in 1..5) {
+    $open = [System.IO.FileMode]::Open; $read = [System.IO.FileAccess]::Read; $share = [System.IO.FileShare]'ReadWrite, Delete'
+    $wrong = @(foreach ($n in 1..10) {
         $file = "$SvcDir/large$n"
         [System.IO.File]::WriteAllText("$file.tmp", '{"action":"run","path":"large.cmd"}')
+        [System.IO.File]::SetAttributes("$file.tmp", 'Hidden')
         [System.IO.File]::Move("$file.tmp", "$file.req.json")
+        [System.IO.File]::SetAttributes("$file.req.json", 'Normal')
         $until = [DateTime]::Now.AddSeconds(20)
         while (-not [System.IO.File]::Exists("$file.res.json") -and [DateTime]::Now -lt $until) { }
-        try { $res = [System.IO.File]::ReadAllText("$file.res.json") | ConvertFrom-Json; if ($res.exit -ne 7) { "an empty answer $($res.error)" } } catch { $_.Exception.Message }
+        # what is in it now, opened so that Windows never refuses it, not even while its rename ends
+        try {
+            $f = [System.IO.File]::Open("$file.res.json", $open, $read, $share)
+            $size = $f.Length
+            $b = New-Object byte[] $size
+            for ($got = 0; $got -lt $size; $got += $more) { $more = $f.Read($b, $got, $size - $got); if ($more -eq 0) { break } }
+            $f.Close()
+            $res = [System.Text.Encoding]::UTF8.GetString($b) | ConvertFrom-Json
+            if ($res.exit -ne 7) { "an answer of $size bytes $($res.error)" }
+        } catch { $_.Exception.Message }
     })
     Test-That "$Os`: labsvc.ps1's answer is whole when it appears" ($wrong.Count -eq 0) $wrong[0]
     Stop-Aside $worker

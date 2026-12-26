@@ -777,9 +777,14 @@ $script:SvcAnswered = $false
 $SvcReadS = 5
 
 # Written under another name and renamed: the worker takes what it finds as *.req.json at once.
+# Hidden until then, as the worker lists no hidden file: Windows still refuses to open a file
+# while its rename ends.
 function Write-SvcRequest([string]$ReqPath, $Req) {
-    [System.IO.File]::WriteAllText($ReqPath + '.tmp', ($Req | ConvertTo-Json -Compress))
-    [System.IO.File]::Move($ReqPath + '.tmp', $ReqPath)
+    $tmp = $ReqPath + '.tmp'
+    [System.IO.File]::WriteAllText($tmp, ($Req | ConvertTo-Json -Compress))
+    [System.IO.File]::SetAttributes($tmp, 'Hidden')
+    [System.IO.File]::Move($tmp, $ReqPath)
+    [System.IO.File]::SetAttributes($ReqPath, 'Normal')
 }
 
 # The worker's answer, its file deleted. The worker of a lab built by wtl 0.9.0 or older writes it

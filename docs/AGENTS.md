@@ -64,8 +64,9 @@ Read [SPEC.md](../SPEC.md) for the design and [docs/CONFIG.md](CONFIG.md) for th
   `Expand-Archive`, `::new()`, classes or `-AsHashtable`. Run `python3 tests/ps_lint.py
   guest/*.ps1` after editing any guest script.
 - **Only the agent writes COM1.** The SYSTEM worker (`labsvc.ps1`) answers through files under
-  `C:\WTL\svc`, each written under another name and renamed (`tests/svc_queue.ps1` checks both
-  sides); output reaches the host as `OUTPUT` events sent by the agent's session.
+  `C:\WTL\svc`, each written under another name and renamed, a request hidden until that is
+  over (`tests/svc_queue.ps1` checks both sides, with `pwsh` or on a lab machine); output
+  reaches the host as `OUTPUT` events sent by the agent's session.
 - **No root and no Samba on the host.** Host folders reach the guests as read-only ISOs
   written by `src/mkiso.rs`; the lab LAN is QEMU `-netdev dgram` multicast on loopback (on
   Windows, where QEMU has no multicast, `-netdev stream` to `wtl`'s LAN hub, `src/lanhub.rs`).

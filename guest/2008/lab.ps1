@@ -382,6 +382,17 @@ $script:SvcAnswered = $false
 # How long an answer may take to be whole once its file is there (see Read-SvcResult).
 $SvcReadS = 5
 
+# Written under another name and renamed: the worker takes what it finds as *.req.json at once.
+# Hidden until then, as the worker lists no hidden file: Windows still refuses to open a file
+# while its rename ends.
+function Write-SvcRequest([string]$ReqPath, $Req) {
+    $tmp = $ReqPath + '.tmp'
+    [System.IO.File]::WriteAllText($tmp, (ConvertTo-WtlJson $Req))
+    [System.IO.File]::SetAttributes($tmp, 'Hidden')
+    [System.IO.File]::Move($tmp, $ReqPath)
+    [System.IO.File]::SetAttributes($ReqPath, 'Normal')
+}
+
 # The worker's answer, its file deleted. The worker of a lab built by wtl 0.9.0 or older writes it
 # in place, so it may still be open or half there: read again until it is whole.
 function Read-SvcResult([string]$ResPath) {
@@ -406,9 +417,7 @@ function Invoke-SvcRequest($Req, [int]$TimeoutS = 120) {
     $id = [Guid]::NewGuid().ToString('N')
     $reqPath = Join-Path $SvcDir ($id + '.req.json')
     $resPath = Join-Path $SvcDir ($id + '.res.json')
-    # written under another name and renamed: the worker never reads half a request
-    [System.IO.File]::WriteAllText($reqPath + '.tmp', (ConvertTo-WtlJson $Req))
-    [System.IO.File]::Move($reqPath + '.tmp', $reqPath)
+    Write-SvcRequest $reqPath $Req
     $start = [DateTime]::Now
     $deadline = $start.AddSeconds($TimeoutS)
     $told = $false
