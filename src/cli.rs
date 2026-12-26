@@ -12,13 +12,15 @@
 //! wtl build-image --os OS ... install Windows into a base image (what `build` does for a
 //!                             missing one)
 //! wtl schema [--dir DIR]      write the JSON Schema of the lab and run files
+//! wtl mcp [--ip IP] [--port PORT] [--allow NET] | --stdio   serve the lab commands to AI
+//!                             agents over MCP (HTTP on 127.0.0.1:8737 by default)
 //! wtl tool mkiso|qmp|serialwait|outputs|lan-hub ...   the building blocks, for debugging
 //! ```
 //!
 //! The 0.8 forms (`run`, `up`, `restore`, `prepare`, `down`, `rm`, `ls`, positional
 //! arguments) still work and print the new form on stderr.
 
-use crate::{lab, lanhub, mkiso, outputs, qmp, schema, serialwait};
+use crate::{lab, lanhub, mcp, mkiso, outputs, qmp, schema, serialwait};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -38,6 +40,7 @@ enum Top {
     Lab(lab::Cmd),
     BuildImage(lab::BuildCli),
     Schema(schema::Cli),
+    Mcp(mcp::Cli),
     /// the building blocks `wtl` is made of, for debugging
     #[command(subcommand)]
     Tool(Tool),
@@ -115,6 +118,7 @@ pub fn main() -> ! {
             }
             r => report("schema", r),
         },
+        Top::Mcp(a) => mcp::main(a),
         Top::Tool(Tool::Mkiso(a)) => report("mkiso", mkiso::cli(a)),
         Top::Tool(Tool::Qmp(a)) => qmp::cli(a),
         Top::Tool(Tool::Serialwait(a)) => serialwait::cli(a),

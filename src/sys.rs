@@ -73,6 +73,31 @@ pub fn kill_hard(pid: u32) -> bool {
     imp::kill(pid, true)
 }
 
+/// Start CMD as the leader of its own process group (Unix) / console process group (Windows):
+/// a Ctrl-C in our terminal does not reach it, and [`interrupt_group`] / [`kill_group`] reach
+/// it and everything it starts that stays in its group.
+pub fn new_group(cmd: &mut Command) {
+    imp::new_group(cmd)
+}
+
+/// Interrupt the group [`new_group`] made for PID, as a terminal Ctrl-C would: SIGTERM to the
+/// group (Unix); CTRL_BREAK_EVENT to its console group (Windows; TerminateProcess when there is
+/// no console to send it on). False if nothing was signalled.
+pub fn interrupt_group(pid: u32) -> bool {
+    imp::interrupt_group(pid)
+}
+
+/// Kill the group [`new_group`] made for PID at once (SIGKILL; Windows: the process itself).
+pub fn kill_group(pid: u32) -> bool {
+    imp::kill_group(pid)
+}
+
+/// Windows: our own stdin/stdout/stderr are not inherited by the processes we start (see
+/// `imp::detach`); elsewhere nothing to do.
+pub fn no_inherit_std_handles() {
+    imp::no_inherit_std_handles()
+}
+
 #[cfg(unix)]
 mod imp {
     use std::os::unix::process::CommandExt;
@@ -114,6 +139,27 @@ mod imp {
         };
         unsafe { libc::kill(p, if hard { libc::SIGKILL } else { libc::SIGTERM }) == 0 }
     }
+
+    pub fn new_group(cmd: &mut Command) {
+        cmd.process_group(0);
+    }
+
+    fn signal_group(pid: u32, sig: libc::c_int) -> bool {
+        match libc::pid_t::try_from(pid) {
+            Ok(p) if p > 1 => unsafe { libc::kill(-p, sig) == 0 },
+            _ => false,
+        }
+    }
+
+    pub fn interrupt_group(pid: u32) -> bool {
+        signal_group(pid, libc::SIGTERM)
+    }
+
+    pub fn kill_group(pid: u32) -> bool {
+        signal_group(pid, libc::SIGKILL)
+    }
+
+    pub fn no_inherit_std_handles() {}
 }
 
 #[cfg(windows)]
@@ -121,7 +167,9 @@ mod imp {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
     use windows_sys::Win32::Foundation::{CloseHandle, SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STILL_ACTIVE};
-    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+    use windows_sys::Win32::System::Console::{
+        GenerateConsoleCtrlEvent, GetStdHandle, CTRL_BREAK_EVENT, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, TerminateProcess, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, PROCESS_QUERY_LIMITED_INFORMATION,
         PROCESS_TERMINATE,
@@ -130,10 +178,14 @@ mod imp {
     pub fn detach(cmd: &mut Command) {
         // a console Ctrl+C is not delivered to a new process group
         cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-        // Windows hands a child every inheritable handle of ours, not just the stdio it is
-        // given: our own stdout, when it is a pipe (`wtl up LAB | tee`, CI, a coding agent),
-        // would stay open in QEMU or the LAN hub, and the reader would wait for them to end.
-        // (Stdio::inherit() still works: std duplicates the handle for that child.)
+        no_inherit_std_handles();
+    }
+
+    /// Windows hands a child every inheritable handle of ours, not just the stdio it is
+    /// given: our own stdout, when it is a pipe (`wtl up LAB | tee`, CI, a coding agent),
+    /// would stay open in QEMU or the LAN hub, and the reader would wait for them to end.
+    /// (Stdio::inherit() still works: std duplicates the handle for that child.)
+    pub fn no_inherit_std_handles() {
         unsafe {
             for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
                 let h = GetStdHandle(id);
@@ -142,6 +194,24 @@ mod imp {
                 }
             }
         }
+    }
+
+    pub fn new_group(cmd: &mut Command) {
+        // keeps its console (CTRL_BREAK_EVENT reaches it), but not our Ctrl+C
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+
+    pub fn interrupt_group(pid: u32) -> bool {
+        // the ctrlc handler wtl installs takes CTRL_BREAK as Ctrl-C; without a console
+        // (a server started by an app) there is nothing to send it on
+        if unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) } != 0 {
+            return true;
+        }
+        kill(pid, true)
+    }
+
+    pub fn kill_group(pid: u32) -> bool {
+        kill(pid, true)
     }
 
     pub fn alive(pid: u32) -> bool {
@@ -180,4 +250,12 @@ mod imp {
     pub fn kill(_: u32, _: bool) -> bool {
         false
     }
+    pub fn new_group(_: &mut Command) {}
+    pub fn interrupt_group(_: u32) -> bool {
+        false
+    }
+    pub fn kill_group(_: u32) -> bool {
+        false
+    }
+    pub fn no_inherit_std_handles() {}
 }

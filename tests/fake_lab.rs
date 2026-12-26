@@ -1487,6 +1487,7 @@ fn driver(args: &[String]) -> i32 {
     include!("fake_lab/coverage.rs");
     include!("fake_lab/fix2_swap.rs");
     include!("fake_lab/fix2_state.rs");
+    include!("fake_lab/mcp.rs");
 
     let leaks = cx.live_fakes();
     if !leaks.is_empty() {

@@ -694,6 +694,32 @@ can send the output files' new bytes every 250 ms while it waits (up to 8 MiB pe
 (`exit=cancelled`); a `system` / `user` one belongs to SYSTEM and runs on until its timeout.
 Exit codes: [Exit codes](#exit-codes).
 
+## wtl mcp
+
+An MCP server ([docs/MCP.md](docs/MCP.md)) in `src/mcp.rs` and `src/mcp/`, std only: a small
+HTTP/1.1 server (one endpoint, `/mcp`; POST, JSON answers, keep-alive, chunked bodies, at most
+4 MiB, 64 connections) or `--stdio` (a line per message, each request on its own thread).
+Every request is classified on its own: `params._meta["io.modelcontextprotocol/protocolVersion"]`
+makes it modern (2026-07-28: the headers must mirror the body, results carry
+`resultType` and `_meta` serverInfo, list results `ttlMs`/`cacheScope`, errors their HTTP
+status), anything else legacy (the version from `initialize` or `MCP-Protocol-Version`; JSON-RPC
+errors with 200). There are no sessions: the jobs are the only state.
+
+A tool that runs a command builds its argv from its parameter table (`--flag=value`, so a value
+is never an option) and starts `<this program> ARGS` as a job, stdin null, stdout and stderr to
+`<runs>/mcp/<YYYYmmdd-HHMMSS>-<pid>/<n>.out|.log` (files, not pipes: QEMU outlives `wtl start`).
+A job is the leader of its own process group (`sys::new_group`; Windows:
+CREATE_NEW_PROCESS_GROUP), so the server's Ctrl-C does not reach it. A thread polls it
+(`try_wait`, 100 ms) and wakes the calls waiting on it; `cancel_job` sends SIGTERM to the group
+(wtl stops as on Ctrl-C, its `wtl build-image` children too) or SIGKILL (`force`); Windows:
+CTRL_BREAK_EVENT to the group, TerminateProcess without a console or with `force`. Job ids are
+`<n>-<4 letters from the pid and clock>`, so an id from an earlier server is not mistaken for
+a new job. Access: the peer must be loopback or in `--allow` (checked on accept); an `Origin`
+must be this host (403), and with a loopback bind so must `Host` (`localhost` itself, a loopback
+address, the bound one). A request must arrive whole within 120 s; a batch holds at most 100
+messages. QEMU's user networking takes a guest's 10.0.2.2 to the host's 127.0.0.1, so a lab
+machine passes the loopback check: HTTP without a token is open to the labs' programs.
+
 ## The control disc's lab.json
 
 Pure ASCII (PowerShell 4 reads it without a BOM), one per machine:

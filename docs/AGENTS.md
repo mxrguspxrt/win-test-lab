@@ -125,6 +125,10 @@ Read [SPEC.md](../SPEC.md) for the design and [docs/CONFIG.md](CONFIG.md) for th
     src/labrun.rs            MultiLab: the build, boot, control + mount discs, steps, result.json
     src/labrun/exec.rs       `wtl exec`: the exec drive, refreshed mounts, QMP disc changes
     src/qemu.rs              Env (WTL_* settings) and the QEMU argv
+    src/mcp.rs, src/mcp/     `wtl mcp`: the MCP protocol (both eras: initialize and
+                             server/discover), tools.rs (tool -> wtl argv), jobs.rs (a child
+                             `wtl` per call, output in <runs>/mcp/), http.rs (HTTP/1.1, the
+                             peer / Origin / Host checks)
     src/{qmp,serialwait,outputs,mkiso,winiso,oslist,sys,util,logx,pyjson,schema,sha256}.rs
     tests/fake_lab.rs        end-to-end suite; one binary that is the test driver, a fake
                              qemu-system-x86_64 (simulates guest/lab.ps1 from the control disc)

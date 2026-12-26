@@ -12,6 +12,7 @@
 //! * [`labrun`]: the runner: builds a lab's 0 state, boots its machines on a private
 //!   LAN, runs a config's steps on each machine and collects the results.
 //! * [`build`]: an unattended Windows install into a base image.
+//! * [`mcp`]: `wtl mcp`, the lab commands as an MCP server for AI agents (HTTP or stdio).
 //! * The building blocks: [`qemu`] (settings + command line), [`qmp`] (the QEMU monitor),
 //!   [`lanhub`] (the lab LAN where QEMU has no multicast: Windows),
 //!   [`serialwait`] / [`outputs`] (the guest's serial event protocol), [`mkiso`] (the
@@ -30,6 +31,7 @@ pub mod lanhub;
 pub mod layers;
 pub mod lock;
 pub mod logx;
+pub mod mcp;
 pub mod mkiso;
 pub mod oslist;
 pub mod outputs;

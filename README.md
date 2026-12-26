@@ -27,6 +27,7 @@ a fresh Windows whenever you want one.
 - [Quick start](#quick-start)
 - [Saved state and unsaved changes](#saved-state-and-unsaved-changes)
 - [Run a command in a running lab: wtl exec](#run-a-command-in-a-running-lab-wtl-exec)
+- [Drive it from an AI agent: wtl mcp](#drive-it-from-an-ai-agent-wtl-mcp)
 - [Tested](#tested)
 - [Lab files and run files](#lab-files-and-run-files)
 - [Thin copies: more labs from one](#thin-copies-more-labs-from-one)
@@ -202,6 +203,27 @@ It works on Server 2012 R2 and newer (not on the 2003 and 2008 R2 machines), in 
 this `wtl` (one an older `wtl` started: `wtl stop --lab LAB`, then `wtl start --lab LAB`). How it
 gets into the running Windows:
 [SPEC.md](https://github.com/mxrguspxrt/win-test-lab/blob/main/SPEC.md#wtl-exec).
+
+## Drive it from an AI agent: wtl mcp
+
+`wtl mcp` serves the lab commands as an [MCP](https://modelcontextprotocol.io) server, so an
+agent gets typed tools (`build_lab`, `start_lab`, `exec`, `run_test`, `save_lab`, `copy_thin`,
+`reset_lab`, `lab_status`, ...) instead of a shell. A long command (a build, a start) answers
+with a job id that `job_status` waits on, so nothing hits the client's call timeout.
+
+```bash
+wtl mcp                                                    # http://127.0.0.1:8737/mcp
+claude mcp add --transport http wtl http://127.0.0.1:8737/mcp
+```
+
+```bash
+claude mcp add wtl -- wtl mcp --stdio                      # or: the agent starts it itself
+```
+
+There is no password: only this host may connect (`--allow` lets others in), and requests
+from web pages are refused. The lab machines reach this host's 127.0.0.1 through QEMU's user
+network, so with HTTP a program in a lab can use the tools too; `--stdio` has no port. Tools, jobs and security:
+[docs/MCP.md](https://github.com/mxrguspxrt/win-test-lab/blob/main/docs/MCP.md).
 
 ## Tested
 
@@ -514,6 +536,8 @@ a key in `wtl.json` or the user config file (paths there are relative to that fi
                                 --updates, --iso, --timeout 12h, ...; --replace installs it again,
                                 refused while labs are built on it unless --delete-labs)
     wtl schema                  write the JSON Schemas of the lab and run files (--dir DIR)
+    wtl mcp                     serve these commands to AI agents over MCP: HTTP on 127.0.0.1:8737
+                                (--ip, --port, --allow NET) or --stdio; no authentication
 
 `--lab` takes a lab's name (any name `wtl list` shows: a lab file `labs/NAME.json` in the home,
 a built-in lab, a thin copy) or the path of a lab `.json`. Times take a unit: `30s`, `15m`, `2h`, `30d`. stdout carries
@@ -530,6 +554,7 @@ different `lan_port`s. `wtl --help` and `wtl COMMAND --help` show every option. 
 - [docs/ENVIRONMENTS.md](https://github.com/mxrguspxrt/win-test-lab/blob/main/docs/ENVIRONMENTS.md): copies of a lab, new computer names, and what each step knows about where it runs.
 - [docs/UPGRADING.md](https://github.com/mxrguspxrt/win-test-lab/blob/main/docs/UPGRADING.md): what changed since 0.8, and the 0.8.0 commands next to the new ones.
 - [docs/ISOS.md](https://github.com/mxrguspxrt/win-test-lab/blob/main/docs/ISOS.md): getting and checking the Windows installers; the Arm64 drivers.
+- [docs/MCP.md](https://github.com/mxrguspxrt/win-test-lab/blob/main/docs/MCP.md): `wtl mcp`, the labs as MCP tools for AI agents.
 - [SPEC.md](https://github.com/mxrguspxrt/win-test-lab/blob/main/SPEC.md): how it works inside (QEMU, guest scripts, the report channel, settings).
 - [docs/AGENTS.md](https://github.com/mxrguspxrt/win-test-lab/blob/main/docs/AGENTS.md): orientation for contributors and coding agents.
 
