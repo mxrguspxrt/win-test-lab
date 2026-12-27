@@ -1,43 +1,46 @@
-//! Jobs: the `wtl` command a tool call runs, as a child process of the server. Its stdout and
-//! stderr go to files (`<runs>/mcp/<server>/<job>.out` / `.log`), never to pipes: a lab's
-//! QEMU and LAN hub outlive the command, and a pipe they held would never end.
+//! Jobs: the `wtl` command a tool call runs, as a child process of the server. Each has a
+//! record folder `<runs>/jobs/<id>/` (see [`crate::jobrec`]): `job.json`, and the files its
+//! stdout and stderr go to (`stdout.txt` / `stderr.txt`), never pipes: a lab's QEMU and LAN
+//! hub outlive the command, and a pipe they held would never end.
 
-use crate::sys;
+use crate::{jobrec, sys};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 /// At most this many jobs run at once (wtl's own locks keep them from clashing; this only
 /// keeps a runaway client from starting thousands of processes).
 pub const MAX_RUNNING: usize = 32;
-/// Finished jobs are forgotten (their files stay) once there are more than this many.
+/// Finished jobs are forgotten (their records stay) once there are more than this many.
 const KEEP_FINISHED: usize = 500;
-/// A server's job folders are deleted this long after it started.
+/// The job folders of an older wtl mcp (`<runs>/mcp/<stamp>-<pid>/`) are deleted this long
+/// after it started.
 const KEEP_FOLDERS: Duration = Duration::from_secs(14 * 24 * 3600);
 
 pub struct Jobs {
     /// what runs a job: this program
     exe: PathBuf,
-    /// `<runs>/mcp/<YYYYmmdd-HHMMSS>-<pid>/`: this server's job files
-    pub dir: PathBuf,
-    /// the job ids' suffix, so an id from an earlier server is not taken for a new job
-    tag: String,
-    next: AtomicU64,
+    /// `<runs>/jobs`: every job's record, this server's and the others'
+    pub root: PathBuf,
+    /// the home, for the records
+    home: Option<String>,
     list: Mutex<Vec<Arc<Job>>>,
 }
 
 pub struct Job {
+    /// its record folder's name
     pub id: String,
     pub tool: String,
     /// the command's arguments after `wtl`
     pub args: Vec<String>,
     pub started: chrono::DateTime<chrono::Local>,
     t0: Instant,
+    /// the record folder
+    pub dir: PathBuf,
     pub out: PathBuf,
     pub log: PathBuf,
     pid: u32,
@@ -53,55 +56,70 @@ struct State {
 }
 
 impl Jobs {
-    pub fn new(runs_dir: &Path) -> Result<Jobs> {
+    pub fn new(runs_dir: &Path, home: Option<&Path>) -> Result<Jobs> {
         let exe = std::env::current_exe().context("cannot find this program's path")?;
-        let root = runs_dir.join("mcp");
-        prune(&root);
-        let pid = std::process::id();
-        let dir = root.join(format!("{}-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"), pid));
-        std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
-        // 4 letters from the pid and the clock: ids differ between servers
-        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-        let mut n = (u64::from(pid) << 32) ^ u64::from(nanos);
-        let mut tag = String::new();
-        for _ in 0..4 {
-            tag.push((b'a' + (n % 26) as u8) as char);
-            n /= 26;
-        }
-        Ok(Jobs { exe, dir, tag, next: AtomicU64::new(1), list: Mutex::new(Vec::new()) })
+        prune_old(&runs_dir.join("mcp"));
+        let root = jobrec::root(runs_dir);
+        jobrec::prune(&root);
+        let home = home.map(|h| h.display().to_string());
+        Ok(Jobs { exe, root, home, list: Mutex::new(Vec::new()) })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Arc<Job>>> {
         self.list.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Start `wtl ARGS` as job of TOOL.
+    /// Start `wtl ARGS` as job of TOOL: its record first (so a child that dies at once still
+    /// has one), then the child, which takes the record over (`WTL_JOB_DIR`).
     pub fn start(&self, tool: &str, args: Vec<String>) -> Result<Arc<Job>> {
         let mut list = self.lock();
         let running = list.iter().filter(|j| j.exit_code().is_none()).count();
         if running >= MAX_RUNNING {
             bail!("{} jobs are running, the most wtl mcp runs at once: wait for one to end (list_jobs)", running);
         }
-        let n = self.next.fetch_add(1, Ordering::SeqCst);
-        let id = format!("{}-{}", n, self.tag);
-        // (again: another server's prune, or a person, may have removed it)
-        std::fs::create_dir_all(&self.dir).with_context(|| format!("cannot create {}", self.dir.display()))?;
-        let out = self.dir.join(format!("{}.out", n));
-        let log = self.dir.join(format!("{}.log", n));
+        let (id, dir) = jobrec::new_dir(&self.root)?;
+        let out = dir.join("stdout.txt");
+        let log = dir.join("stderr.txt");
         let fo = std::fs::File::create(&out).with_context(|| format!("cannot create {}", out.display()))?;
         let fl = std::fs::File::create(&log).with_context(|| format!("cannot create {}", log.display()))?;
+        let started = chrono::Local::now();
+        let rec = jobrec::JobFile {
+            format: 1,
+            id: id.clone(),
+            command: jobrec::command_line(&args),
+            argv: args.clone(),
+            cwd: std::env::current_dir().ok().map(|d| d.display().to_string()),
+            home: self.home.clone(),
+            source: "mcp".into(),
+            tool: Some(tool.to_string()),
+            started: jobrec::stamp(&started),
+            state: "running".into(),
+            stdout: Some(out.display().to_string()),
+            stderr: Some(log.display().to_string()),
+            ..Default::default()
+        };
+        jobrec::write(&dir, &rec)?;
         let mut cmd = Command::new(&self.exe);
         cmd.args(&args).stdin(Stdio::null()).stdout(fo).stderr(fl);
+        cmd.env(jobrec::JOB_DIR, &dir).env(jobrec::JOB_TOOL, tool).env_remove(jobrec::JOB_PARENT).env_remove(jobrec::JOB_SOURCE);
         // its own process group: cancel reaches the programs it starts and waits for (a
         // build's `wtl build-image` installs), and a Ctrl-C to the server does not reach it
         sys::new_group(&mut cmd);
-        let child = cmd.spawn().with_context(|| format!("cannot run {}", self.exe.display()))?;
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                // never ran: its record says so
+                jobrec::finish_reaped(&dir, 127, false);
+                return Err(e).with_context(|| format!("cannot run {}", self.exe.display()));
+            }
+        };
         let job = Arc::new(Job {
             id,
             tool: tool.to_string(),
             args,
-            started: chrono::Local::now(),
+            started,
             t0: Instant::now(),
+            dir,
             out,
             log,
             pid: child.id(),
@@ -136,9 +154,9 @@ impl Jobs {
     }
 }
 
-/// Delete the job folders of servers that started more than [`KEEP_FOLDERS`] ago and no
-/// longer run (only folders named like ours: `YYYYmmdd-HHMMSS-PID`).
-fn prune(root: &Path) {
+/// Delete the job folders an older wtl mcp made (`<runs>/mcp/YYYYmmdd-HHMMSS-PID`, no longer
+/// made) more than [`KEEP_FOLDERS`] after it started, once that server no longer runs.
+fn prune_old(root: &Path) {
     let Ok(rd) = std::fs::read_dir(root) else { return };
     let now = chrono::Local::now().naive_local();
     for e in rd.flatten() {
@@ -153,6 +171,8 @@ fn prune(root: &Path) {
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
+    // the folder itself, once empty
+    let _ = std::fs::remove_dir(root);
 }
 
 impl Job {
@@ -160,21 +180,36 @@ impl Job {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Wait for the child to end (polling, so `cancel` can still reach it), then record it.
+    /// Wait for the child to end (polling, so `cancel` can still reach it), then record it:
+    /// in memory, and in its record if the child could not (killed, crashed) or the server
+    /// cancelled it.
     fn reap(&self) {
         loop {
             {
                 let mut st = self.lock();
-                let Some(c) = st.child.as_mut() else { return };
-                let ended = match c.try_wait() {
-                    Ok(Some(s)) => Some(exit_code(s)),
-                    Ok(None) => None,
-                    Err(_) => Some(-1),
+                let ended = match st.child.as_mut() {
+                    // cancel saw it end
+                    None => true,
+                    Some(c) => match c.try_wait() {
+                        Ok(Some(s)) => {
+                            st.exit = Some(exit_code(s));
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(_) => {
+                            st.exit = Some(-1);
+                            true
+                        }
+                    },
                 };
-                if let Some(code) = ended {
+                if ended {
                     st.child = None;
-                    st.exit = Some(code);
-                    st.took = Some(self.t0.elapsed());
+                    if st.took.is_none() {
+                        st.took = Some(self.t0.elapsed());
+                    }
+                    let (exit, cancelled) = (st.exit.unwrap_or(-1), st.cancelled);
+                    drop(st);
+                    jobrec::finish_reaped(&self.dir, exit, cancelled);
                     self.done.notify_all();
                     return;
                 }
@@ -229,25 +264,28 @@ impl Job {
 
     /// `wtl ARGS` as one line, for the log and the answers.
     pub fn command(&self) -> String {
-        let mut s = String::from("wtl");
-        for a in &self.args {
-            s.push(' ');
-            s.push_str(&crate::qemu::shell_quote(a));
-        }
-        s
+        jobrec::command_line(&self.args)
     }
 
-    /// The job without its output (list_jobs), as of `s`.
-    pub fn summary(&self, s: &Snap) -> Value {
-        json!({
-            "job": self.id,
-            "tool": self.tool,
-            "command": self.command(),
-            "state": s.state_word(),
-            "exit_code": s.exit,
-            "started": self.started.to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
-            "seconds": s.seconds,
-        })
+    /// The job as list_jobs and job_status show it: its state from memory (it may be newer
+    /// than the record), the rest from its record. Once it ended, a cancel its record shows
+    /// counts too (another server's cancel_job, or the job's own on a SIGTERM from there).
+    pub fn view(&self) -> View {
+        let s = self.snap();
+        let rec = jobrec::load(&self.dir);
+        let cancelled = s.cancelled || (s.exit.is_some() && rec.as_ref().is_some_and(|r| r.cancelled));
+        View {
+            id: self.id.clone(),
+            tool: Some(self.tool.clone()),
+            command: self.command(),
+            state: jobrec::state_of(s.exit, cancelled).to_string(),
+            exit: s.exit,
+            seconds: Some(s.seconds),
+            started: jobrec::stamp(&self.started),
+            out: Some(self.out.clone()),
+            log: Some(self.log.clone()),
+            rec,
+        }
     }
 }
 
@@ -258,15 +296,66 @@ pub struct Snap {
     pub seconds: f64,
 }
 
-impl Snap {
-    /// running, done (exit 0), failed, or cancelled
-    pub fn state_word(&self) -> &'static str {
-        match (self.exit, self.cancelled) {
-            (None, _) => "running",
-            (Some(_), true) => "cancelled",
-            (Some(0), false) => "done",
-            (Some(_), false) => "failed",
+/// A job as the tools show it: one of this server's, or any job's record on disk (another
+/// server's, an earlier one's, a command run in a terminal).
+pub struct View {
+    pub id: String,
+    pub tool: Option<String>,
+    pub command: String,
+    /// running, done, failed, cancelled or lost
+    pub state: String,
+    pub exit: Option<i32>,
+    pub seconds: Option<f64>,
+    pub started: String,
+    /// its stdout and stderr files (None: they went to the terminal it ran in)
+    pub out: Option<PathBuf>,
+    pub log: Option<PathBuf>,
+    pub rec: Option<jobrec::JobFile>,
+}
+
+impl View {
+    /// The job of the record in `dir`.
+    pub fn of_record(dir: &Path, rec: jobrec::JobFile) -> View {
+        let state = jobrec::seen_state(dir, &rec);
+        // the files in its folder, whatever the record says
+        let file = |has: bool, name: &str| if has { Some(dir.join(name)) } else { None };
+        View {
+            id: dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            tool: rec.tool.clone(),
+            command: rec.command.clone(),
+            exit: rec.exit_code,
+            seconds: jobrec::seconds(&rec, &state),
+            started: rec.started.clone(),
+            out: file(rec.stdout.is_some(), "stdout.txt"),
+            log: file(rec.stderr.is_some(), "stderr.txt"),
+            state,
+            rec: Some(rec),
         }
+    }
+
+    pub fn source(&self) -> &str {
+        self.rec.as_ref().map(|r| r.source.as_str()).filter(|s| !s.is_empty()).unwrap_or("mcp")
+    }
+
+    /// The job without its output (list_jobs).
+    pub fn summary(&self) -> Value {
+        let r = self.rec.clone().unwrap_or_default();
+        json!({
+            "job": self.id,
+            "tool": self.tool,
+            "command": self.command,
+            "source": self.source(),
+            "state": self.state,
+            "exit_code": self.exit,
+            "started": self.started,
+            "seconds": self.seconds,
+            "lab": r.lab,
+            "config": r.config,
+            "image": r.image,
+            "pid": r.pid,
+            "parent": r.parent,
+            "run_dir": r.run_dir,
+        })
     }
 }
 
@@ -356,7 +445,7 @@ mod tests {
     }
 
     #[test]
-    fn prune_keeps_recent_and_foreign() {
+    fn prune_old_keeps_recent_and_foreign() {
         let d = std::env::temp_dir().join(format!("wtl-mcp-prune-{}", std::process::id()));
         let old = d.join("20200101-000000-123");
         let new = d.join(format!("{}-9", chrono::Local::now().format("%Y%m%d-%H%M%S")));
@@ -366,11 +455,16 @@ mod tests {
         for p in [&old, &new, &other, &live] {
             std::fs::create_dir_all(p).unwrap();
         }
-        prune(&d);
+        prune_old(&d);
         assert!(!old.exists());
         assert!(new.exists());
         assert!(other.exists());
         assert!(live.exists());
-        let _ = std::fs::remove_dir_all(&d);
+        // emptied: the folder goes too
+        for p in [&new, &other, &live] {
+            std::fs::remove_dir(p).unwrap();
+        }
+        prune_old(&d);
+        assert!(!d.exists());
     }
 }

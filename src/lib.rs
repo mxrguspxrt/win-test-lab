@@ -13,6 +13,8 @@
 //!   LAN, runs a config's steps on each machine and collects the results.
 //! * [`build`]: an unattended Windows install into a base image.
 //! * [`mcp`]: `wtl mcp`, the lab commands as an MCP server for AI agents (HTTP or stdio).
+//! * [`jobrec`]: the job records (`<runs>/jobs/<id>/job.json`) of the commands that change
+//!   something and of every command `wtl mcp` runs.
 //! * The building blocks: [`qemu`] (settings + command line), [`qmp`] (the QEMU monitor),
 //!   [`lanhub`] (the lab LAN where QEMU has no multicast: Windows),
 //!   [`serialwait`] / [`outputs`] (the guest's serial event protocol), [`mkiso`] (the
@@ -24,6 +26,7 @@ pub mod build;
 pub mod cli;
 pub mod envs;
 pub mod home;
+pub mod jobrec;
 pub mod lab;
 pub mod labdef;
 pub mod labrun;

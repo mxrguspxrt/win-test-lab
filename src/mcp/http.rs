@@ -157,7 +157,7 @@ pub fn serve(server: Arc<Server>, ip: IpAddr, port: u16, allow: &[Net]) -> Resul
         warn(&format!("these may connect too, with no password: {} (they can run commands in your labs)", nets.join(" ")));
     }
     warn("the lab machines reach this host's 127.0.0.1 as 10.0.2.2 (QEMU user networking): a program in a lab can use these tools too (--stdio has no port)");
-    log(&format!("wtl mcp: job output in {}", server.jobs.dir.display()));
+    log(&format!("wtl mcp: job records in {}", server.jobs.root.display()));
     let active = Arc::new(AtomicUsize::new(0));
     for s in l.incoming() {
         let Ok(s) = s else { continue };

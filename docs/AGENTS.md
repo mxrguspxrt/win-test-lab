@@ -129,8 +129,11 @@ Read [SPEC.md](../SPEC.md) for the design and [docs/CONFIG.md](CONFIG.md) for th
     src/qemu.rs              Env (WTL_* settings) and the QEMU argv
     src/mcp.rs, src/mcp/     `wtl mcp`: the MCP protocol (both eras: initialize and
                              server/discover), tools.rs (tool -> wtl argv), jobs.rs (a child
-                             `wtl` per call, output in <runs>/mcp/), http.rs (HTTP/1.1, the
-                             peer / Origin / Host checks)
+                             `wtl` per call, output in <runs>/jobs/<id>/), http.rs (HTTP/1.1,
+                             the peer / Origin / Host checks)
+    src/jobrec.rs            job records <runs>/jobs/<id>/job.json (+ job.lock, held while it
+                             runs) of the commands that change something and of every `wtl
+                             mcp` job; begun and finished in cli.rs
     src/{qmp,serialwait,outputs,mkiso,winiso,oslist,sys,util,logx,pyjson,schema,sha256}.rs
     tests/fake_lab.rs        end-to-end suite; one binary that is the test driver, a fake
                              qemu-system-x86_64 (simulates guest/lab.ps1 from the control disc)
@@ -152,7 +155,7 @@ was clean, `<vm>.license.json` = its last `LAB_LICENSE` (`.license.wait` while o
 due); `0-state.json` = built, `env.json` = a thin copy; serial logs; `runs/test/<id>/` with
 id `<YYYYmmdd-HHMMSS>-<lab id>[-N]` (= `WTL_RUN_ID`), `runs/exec/<id>/`), `labs/state/+wtl/`
 (locks, journal, tmp; no lab can be called `+...`), `iso-files/`, `runs/` (base-image build
-scratch). `wtl home` shows where each one is.
+scratch; `runs/jobs/<id>/` the job records). `wtl home` shows where each one is.
 
 ## When you change things
 
@@ -207,10 +210,13 @@ environment of the fake QEMU and qemu-img: `FAKE_IGNORE_POWERDOWN=<vm>`,
 `FAKE_LICENSE_MINUTES=<n>` (an evaluation edition reports n minutes left after its ready
 event), `FAKE_LICENSE_DELAY_MS=<ms>` (its licensing query takes that long),
 `FAKE_RENAME_FAIL` (`--rename-machine` fails), `FAKE_VNC_STEAL`, `FAKE_OLD_QEMU`,
-`FAKE_QEMU_MAX_LIFETIME`. In a step's or `wtl exec`'s program (a file on a mounted folder):
-`FAKE_EXIT=<n>`, `FAKE_LAB_FAIL`, `FAKE_HANG` (a step stops the guest; an exec runs until its
-timeout or a cancel), `FAKE_CRASH` (kills the VM), `FAKE_SHOW_DISK` (adds the content keys of
-the disk the guest runs on to the output). tests/fake_lab.rs's header has the details.
+`FAKE_QEMU_MAX_LIFETIME`, `FAKE_NO_STEP_START` (no `LAB_STEP_START`, as an older guest). In a
+step's or `wtl exec`'s program (a file on a mounted folder): `FAKE_EXIT=<n>`, `FAKE_LAB_FAIL`,
+`FAKE_HANG` (a step sends its output, then stops the guest; an exec runs until its timeout or
+a cancel), `FAKE_CRASH` (kills the VM), `FAKE_SHOW_DISK` (adds the content keys of the disk
+the guest runs on to the output), `FAKE_SLOW_OUTPUT` with `FAKE_SLEEP_MS=<ms>` (a step's
+output a line at a time, that far apart), `FAKE_STDERR` (a step writes to stderr too).
+tests/fake_lab.rs's header has the details.
 
 Publishing to crates.io only after the maintainer has reviewed the package and said yes: a
 published version can never be replaced, only yanked.

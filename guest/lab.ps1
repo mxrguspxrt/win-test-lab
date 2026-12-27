@@ -916,16 +916,21 @@ function Get-LabRunDoneFile($Run) {
 }
 
 # Run one step on this machine. $S has: as (system|logon|user), user, password, path, args,
-# keep_running. Reports LAB_STEP machine=.. as=.. n=.. script=.. exit=.. [secs=..].
+# keep_running. Reports LAB_STEP_START machine=.. as=.. n=.. script=.. timeout=.. first, then
+# the step's output while it runs (OUTPUT stream=step<n>out|step<n>err), then
+# LAB_STEP machine=.. as=.. n=.. script=.. exit=.. [secs=..].
 function Invoke-LabMultiStep($Cfg, [string]$Machine, [int]$N, $S, [int]$TimeoutS) {
     $as = [string]$S.as_
     if (-not $as) { $as = [string]$S.'as' }   # defensive: ConvertFrom-Json key may be 'as_' or 'as'
     $path = [string]$S.path
     $argsLine = [string]$S.args
     $keep = $false; if ($S.keep_running) { $keep = [bool]$S.keep_running }
+    # before anything that can fail: the host then knows which step was running
+    Send-WtlEvent 'LAB_STEP_START' @('machine', $Machine, 'as', $as, 'n', $N, 'script', $path, 'timeout', $TimeoutS)
     $runDir = 'C:\WTL\run'
     if (-not (Test-Path $runDir)) { New-Item -ItemType Directory -Path $runDir -Force | Out-Null }
-    $out = Join-Path $runDir ("step$N.out"); $err = Join-Path $runDir ("step$N.err")
+    $out = New-LabStream (Join-Path $runDir ("step$N.out")) "step${N}out" $LabStepCap
+    $err = New-LabStream (Join-Path $runDir ("step$N.err")) "step${N}err" $LabStepCap
 
     $launch = Resolve-LabRun $path $argsLine $as
     if (-not $launch.ok) {
@@ -935,15 +940,18 @@ function Invoke-LabMultiStep($Cfg, [string]$Machine, [int]$N, $S, [int]$TimeoutS
         $res = Invoke-LabStepForeground $N $launch $out $err $TimeoutS $keep
     } else {
         # 'system' or 'user': the SYSTEM worker runs it
-        $req = New-LabSvcRun $Cfg $launch $as ([string]$S.user) ([string]$S.password) (Get-LabRunEnv $Cfg) $TimeoutS $out $err $keep
-        $res = Invoke-SvcRequest $req ($TimeoutS + 60)
+        $req = New-LabSvcRun $Cfg $launch $as ([string]$S.user) ([string]$S.password) (Get-LabRunEnv $Cfg) $TimeoutS $out.path $err.path $keep
+        $res = Invoke-LabSvcStep $req ($TimeoutS + 60) $out $err
     }
     if (-not $res.ok) {
+        # a program that did not start has no output; anything already sent is ended
+        if ($out.seq -gt 0) { Send-LabStream $out $true }
+        if ($err.seq -gt 0) { Send-LabStream $err $true }
         Send-WtlEvent 'LAB_STEP' @('machine', $Machine, 'as', $as, 'n', $N, 'script', $path, 'exit', 'launchfail') ([string]$res.error)
         return 1
     }
-    Send-Output ("step" + $N + "out") $out
-    Send-Output ("step" + $N + "err") $err
+    Send-LabStream $out $true
+    Send-LabStream $err $true
     if ($res.running) {
         Send-WtlEvent 'LAB_STEP' @('machine', $Machine, 'as', $as, 'n', $N, 'script', $path, 'exit', 'running', 'secs', $res.secs)
         return 0
@@ -954,6 +962,121 @@ function Invoke-LabMultiStep($Cfg, [string]$Machine, [int]$N, $S, [int]$TimeoutS
     }
     Send-WtlEvent 'LAB_STEP' @('machine', $Machine, 'as', $as, 'n', $N, 'script', $path, 'exit', ([int]$res.exit), 'secs', $res.secs)
     return 0
+}
+
+# ---------------------------------------------------------------- output while a program runs
+#
+# A step's (or wtl exec's) stdout and stderr go to files; what a file has grown by is sent every
+# tick as OUTPUT chunks, seq rising from 0 per stream and never sent again, and once the program
+# ended one OUTPUT_END. The host files the chunks by seq, so an older guest that sends them all
+# at the end gives the same result.
+
+$LabChunk = 768
+$LabStepCap = 262144   # output bytes sent per step stream (what agent.ps1's Send-Output sends)
+$LabTickChunks = 8     # chunks per stream and tick while the program runs, so the waits stay on time
+
+# The stream for the file $Path, sent as stream $Name, at most $Cap bytes. hold: an old file of
+# the same name could not be deleted, so nothing is read until the worker has replaced it.
+function New-LabStream([string]$Path, [string]$Name, [long]$Cap) {
+    return @{ path = $Path; name = $Name; cap = $Cap; off = [long]0; seq = 0; total = [long]0; hold = $false }
+}
+
+# Send what the file $S.path has grown by since $S.off as OUTPUT chunks of stream $S.name, at
+# most $Max chunks (0: all); with $Final, all of it and then OUTPUT_END. A held stream sends
+# nothing, not even OUTPUT_END.
+function Send-LabStream($S, [bool]$Final, [int]$Max = 0) {
+    if ($S.hold) { return }
+    $fs = $null
+    try {
+        if (Test-Path -LiteralPath $S.path) {
+            $fs = New-Object System.IO.FileStream($S.path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+            $S.total = [long]$fs.Length
+            $want = [Math]::Min($S.total, [long]$S.cap)
+            $sent = 0
+            while ($S.off -lt $want) {
+                if (-not $Final -and $Max -gt 0 -and $sent -ge $Max) { break }
+                $n = [int][Math]::Min([long]$LabChunk, $want - $S.off)
+                $buf = New-Object byte[] $n
+                [void]$fs.Seek($S.off, [System.IO.SeekOrigin]::Begin)
+                $got = $fs.Read($buf, 0, $n)
+                if ($got -le 0) { break }
+                Send-WtlEvent 'OUTPUT' @('stream', $S.name, 'seq', $S.seq) ([Convert]::ToBase64String($buf, 0, $got))
+                $S.seq = $S.seq + 1
+                $S.off = $S.off + $got
+                $sent++
+            }
+        }
+    } catch {
+        # the program may still hold the file without read sharing: try again next time
+    } finally {
+        if ($fs -ne $null) { $fs.Dispose() }
+    }
+    if ($Final) {
+        Send-WtlEvent 'OUTPUT_END' @('stream', $S.name, 'bytes', $S.total, 'sent', $S.off, 'truncated', ([int]($S.total -gt $S.off)))
+    }
+}
+
+# Delete $S.path (an earlier run's output); if that fails, hold the stream.
+function Clear-LabStream($S) {
+    try {
+        if (Test-Path -LiteralPath $S.path) { Remove-Item -LiteralPath $S.path -Force -ErrorAction Stop }
+    } catch {
+        # what the old file looked like, so a file the worker replaced is told apart
+        try { $i = Get-Item -LiteralPath $S.path -Force -ErrorAction Stop; $S.oldw = $i.LastWriteTimeUtc.Ticks; $S.oldn = $i.Length } catch { }
+        $S.hold = $true
+    }
+}
+
+# A held stream whose old file is gone or changed since Clear-LabStream: the worker took the
+# request and deleted it, so the file is this run's. (Before any answer, at the deadline.)
+function Update-LabStreamHold($S) {
+    if (-not $S.hold -or $S.oldw -eq $null) { return }
+    $i = Get-Item -LiteralPath $S.path -Force -ErrorAction SilentlyContinue
+    if ($i -eq $null -or $i.LastWriteTimeUtc.Ticks -ne $S.oldw -or $i.Length -ne $S.oldn) { $S.hold = $false }
+}
+
+# A step run by the SYSTEM worker: Invoke-SvcRequest's waits and answer, but the request is
+# written here and the step's output ($So, $Se) sent while the worker runs it.
+function Invoke-LabSvcStep($Req, [int]$TimeoutS, $So, $Se) {
+    $TimeoutS = $TimeoutS * $script:LabSlow
+    if (-not $script:SvcAnswered) { $TimeoutS = [Math]::Max($TimeoutS, $SvcStartS * $script:LabSlow) }
+    if (-not (Test-Path $SvcDir)) { New-Item -ItemType Directory -Path $SvcDir -Force | Out-Null }
+    # the worker deletes the old files only when it takes the request: until then this would
+    # send them
+    Clear-LabStream $So
+    Clear-LabStream $Se
+    $id = [Guid]::NewGuid().ToString('N')
+    $reqPath = Join-Path $SvcDir ($id + '.req.json')
+    $resPath = Join-Path $SvcDir ($id + '.res.json')
+    Write-SvcRequest $reqPath $Req
+    $start = [DateTime]::Now
+    $deadline = $start.AddSeconds($TimeoutS)
+    $told = $false
+    while (-not (Test-Path -LiteralPath $resPath)) {
+        if ([DateTime]::Now -ge $deadline) {
+            # a held stream is still the old run's file unless the worker replaced it: then it is sent
+            Update-LabStreamHold $So
+            Update-LabStreamHold $Se
+            Send-LabStream $So $true
+            Send-LabStream $Se $true
+            throw "the privileged worker did not answer within ${TimeoutS}s (is WTL-Svc running?)"
+        }
+        if (-not $script:SvcAnswered -and -not $told -and ([DateTime]::Now - $start).TotalSeconds -ge 30) {
+            Send-LabPhase 'waiting for the SYSTEM worker (WTL-Svc) to start'
+            $told = $true
+        }
+        Send-LabStream $So $false $LabTickChunks
+        Send-LabStream $Se $false $LabTickChunks
+        Start-Sleep -Milliseconds 300
+    }
+    $res = Read-SvcResult $resPath
+    # the worker deleted the old files and started the program: the files are this run's now
+    if ($res.ok) { $So.hold = $false; $Se.hold = $false }
+    if (-not $script:SvcAnswered -and $told) {
+        Send-LabPhase ('the SYSTEM worker answered after {0:N0}s' -f ([DateTime]::Now - $start).TotalSeconds)
+    }
+    $script:SvcAnswered = $true
+    return $res
 }
 
 # ---------------------------------------------------------------- how a program is started
@@ -1132,16 +1255,19 @@ function Start-LabLaunch($Launch, [string]$Out, [string]$Err, $EnvH) {
     return $proc
 }
 
-# Run a step in the current (logged-on) session, capturing its stdout/stderr to files. With
-# $Keep, a program still running at the deadline is left running and counts as "running".
-function Invoke-LabStepForeground([int]$N, $Launch, [string]$Out, [string]$Err, [int]$TimeoutS, [bool]$Keep) {
+# Run a step in the current (logged-on) session, capturing its stdout/stderr to the files of
+# the streams $Out and $Err (New-LabStream), whose growth is sent while it runs. With $Keep, a
+# program still running at the deadline is left running and counts as "running".
+function Invoke-LabStepForeground([int]$N, $Launch, $Out, $Err, [int]$TimeoutS, [bool]$Keep) {
     $t0 = [DateTime]::Now
     $proc = $null
-    try { $proc = Start-LabLaunch $Launch $Out $Err @{} } catch { return @{ ok = $false; error = $_.Exception.Message } }
+    try { $proc = Start-LabLaunch $Launch $Out.path $Err.path @{} } catch { return @{ ok = $false; error = $_.Exception.Message } }
     $deadline = $t0.AddSeconds([Math]::Max(5, $TimeoutS))
     $timedOut = $false
     while (-not $proc.HasExited) {
         if ([DateTime]::Now -ge $deadline) { $timedOut = $true; break }
+        Send-LabStream $Out $false $LabTickChunks
+        Send-LabStream $Err $false $LabTickChunks
         Start-Sleep -Milliseconds 250
     }
     $secs = [Math]::Round(([DateTime]::Now - $t0).TotalSeconds, 1)
@@ -1164,7 +1290,6 @@ function Invoke-LabStepForeground([int]$N, $Launch, [string]$Out, [string]$Err, 
 # LAB_EXEC_DONE id= exit=N|timeout|launchfail|cancelled secs=.
 
 $ExecFile = 'WTLEXEC.JSON'
-$ExecChunk = 768
 $ExecCap = 8388608   # output bytes sent per stream
 $script:ExecLast = ''
 
@@ -1186,36 +1311,6 @@ function Test-LabExecCancel([string]$Id) {
     if ($r -eq $null -or -not [string]$r.id -or [string]$r.id -eq $script:ExecLast) { return $false }
     $script:ExecLast = [string]$r.id
     return ([string]$r.cancel -eq $Id)
-}
-
-# Send what the file $S.path has grown by since $S.off as OUTPUT chunks of stream $S.name; with
-# $Final, also OUTPUT_END.
-function Send-LabExecOutput($S, [bool]$Final) {
-    $fs = $null
-    try {
-        if (Test-Path -LiteralPath $S.path) {
-            $fs = New-Object System.IO.FileStream($S.path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
-            $S.total = [long]$fs.Length
-            $want = [Math]::Min($S.total, [long]$ExecCap)
-            while ($S.off -lt $want) {
-                $n = [int][Math]::Min([long]$ExecChunk, $want - $S.off)
-                $buf = New-Object byte[] $n
-                [void]$fs.Seek($S.off, [System.IO.SeekOrigin]::Begin)
-                $got = $fs.Read($buf, 0, $n)
-                if ($got -le 0) { break }
-                Send-WtlEvent 'OUTPUT' @('stream', $S.name, 'seq', $S.seq) ([Convert]::ToBase64String($buf, 0, $got))
-                $S.seq = $S.seq + 1
-                $S.off = $S.off + $got
-            }
-        }
-    } catch {
-        # the program may still hold the file without read sharing: try again next time
-    } finally {
-        if ($fs -ne $null) { $fs.Dispose() }
-    }
-    if ($Final) {
-        Send-WtlEvent 'OUTPUT_END' @('stream', $S.name, 'bytes', $S.total, 'sent', $S.off, 'truncated', ([int]($S.total -gt $S.off)))
-    }
 }
 
 # Give drive $Letter its letter again (its disc was just changed; Windows may need a moment to
@@ -1241,8 +1336,8 @@ function Invoke-LabExec($Cfg, $Req) {
     Send-WtlEvent 'LAB_EXEC_START' @('id', $id, 'machine', [string]$Cfg.machine, 'as', $as, 'path', $path)
     $t0 = [DateTime]::Now
     $runDir = 'C:\WTL\run'
-    $out = @{ path = (Join-Path $runDir "exec-$id.out"); name = "x${id}out"; off = [long]0; seq = 0; total = [long]0 }
-    $err = @{ path = (Join-Path $runDir "exec-$id.err"); name = "x${id}err"; off = [long]0; seq = 0; total = [long]0 }
+    $out = New-LabStream (Join-Path $runDir "exec-$id.out") "x${id}out" $ExecCap
+    $err = New-LabStream (Join-Path $runDir "exec-$id.err") "x${id}err" $ExecCap
     $exit = 'launchfail'; $note = ''
     $proc = $null; $resPath = $null
     try {
@@ -1291,15 +1386,15 @@ function Invoke-LabExec($Cfg, $Req) {
                     Send-LabPhase "exec ${id}: a system/user command cannot be stopped from here; it runs until its timeout (${timeout}s)"
                 }
             }
-            Send-LabExecOutput $out $false
-            Send-LabExecOutput $err $false
+            Send-LabStream $out $false
+            Send-LabStream $err $false
             Start-Sleep -Milliseconds 250
         }
     } catch {
         $exit = 'launchfail'; $note = $_.Exception.Message
     }
-    Send-LabExecOutput $out $true
-    Send-LabExecOutput $err $true
+    Send-LabStream $out $true
+    Send-LabStream $err $true
     $secs = [Math]::Round(([DateTime]::Now - $t0).TotalSeconds, 1)
     Send-WtlEvent 'LAB_EXEC_DONE' @('id', $id, 'machine', [string]$Cfg.machine, 'exit', $exit, 'secs', $secs) $note
 }

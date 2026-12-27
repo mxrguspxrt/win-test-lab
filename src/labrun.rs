@@ -22,17 +22,19 @@ use crate::logx::{err, log, ok, warn};
 use crate::oslist::{self, OsInfo};
 use crate::qemu::{self, Arch, Env, Lan, Opts};
 use crate::qmp::{Addr, Qmp};
-use crate::serialwait::{Outcome, Wait};
+use crate::serialwait::{self, Outcome, Wait};
 use crate::{lanhub, mkiso, outputs, pyjson, sys, util};
 use anyhow::{anyhow, bail, Context, Result};
 use indexmap::IndexMap;
 use serde::Serialize;
+use serde_json::json;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 mod exec;
 pub mod ops;
+mod testrec;
 pub use exec::{win_quote, ExecReq, EXIT_CANCELLED, EXIT_ERROR, EXIT_LAUNCH, EXIT_TIMEOUT};
 
 /// Administratively-scoped IPv4 multicast group for the lab LAN (239.0.0.0/8 is site-local
@@ -284,7 +286,8 @@ struct StepResult {
     /// per-machine 1-based step index
     n: i64,
     script: String,
-    /// the guest's reported exit: a number, or "running"/"timeout"/"launchfail"
+    /// the guest's reported exit: a number, or "running"/"timeout"/"launchfail"; "unfinished"
+    /// for a step that started and had not ended when the run broke off
     exit: String,
     expect_exit: i64,
     secs: f64,
@@ -304,7 +307,8 @@ struct RunResult {
     run_id: String,
     /// the run's variables and the values used (a secret one as `***`)
     vars: IndexMap<String, String>,
-    /// "ok" if every step met its expect_exit, else "failed"
+    /// "ok" if every step met its expect_exit, else "failed"; "timeout"/"error" when the run
+    /// broke off; "running" while it runs
     status: String,
     steps: Vec<StepResult>,
 }
@@ -362,6 +366,16 @@ pub struct MultiLab {
     throwaway: bool,
     /// a throwaway test's results folder: where a failure's logs and screenshot are kept
     results: Option<PathBuf>,
+    /// a test's record in its results folder, kept up to date while it runs
+    rec: Option<testrec::TestRec>,
+    /// a test's machines with steps that are up while the others still boot: their guests
+    /// run their steps already, so the boot waits read them too ([`MultiLab::feed_steps`])
+    feed: Vec<String>,
+    /// how a machine's run ended (LAB_RUN_DONE, LAB_FAIL, ERROR) when that was read before
+    /// run_steps began
+    held: HashMap<String, Outcome>,
+    /// the test's steps that ended, one record a step (the last run of it)
+    ended: Vec<StepResult>,
 }
 
 impl Vm {
@@ -717,6 +731,10 @@ impl MultiLab {
             qmp_tcp,
             throwaway: opts.throwaway.is_some(),
             results: None,
+            rec: None,
+            feed: Vec::new(),
+            held: HashMap::new(),
+            ended: Vec::new(),
         })
     }
 
@@ -819,6 +837,7 @@ impl MultiLab {
     // ---------------------------------------------------------------- waiting
 
     fn interrupted(&self) -> anyhow::Error {
+        crate::jobrec::mark_cancelled();
         eprintln!();
         if self.throwaway {
             warn(&format!("interrupted; the throwaway copy is stopped and deleted (lab {} is untouched)", self.name));
@@ -1609,11 +1628,26 @@ impl MultiLab {
     }
 
     fn serial_wait(&mut self, vm: &str, until: &[&str], fail: &[&str], timeout: f64) -> Result<Outcome> {
+        self.serial_wait_in(vm, until, fail, timeout, false)
+    }
+
+    /// [`MultiLab::serial_wait`]; with LIVE every event read also goes to the test's record
+    /// (a step's start, its output as it comes, the other guest events).
+    fn serial_wait_in(&mut self, vm: &str, until: &[&str], fail: &[&str], timeout: f64, live: bool) -> Result<Outcome> {
         let mut restarts = 0;
+        let mut end = Instant::now() + Duration::from_secs_f64(timeout.max(0.0));
         loop {
+            // while a test's machines boot, those that are up are read every 2 s
+            let left = end.saturating_duration_since(Instant::now()).as_secs_f64();
+            let feeding = !self.feed.is_empty();
+            let slice = if feeding { left.min(2.0) } else { left };
             let mut off = self.offsets.get(vm).copied().unwrap_or(0);
-            let w = Wait { until, fail, timeout: Some(timeout), pid: self.read_pid(vm), progress: true, events_file: None };
-            let o = w.run(&self.st(&format!("{}.serial.log", vm)), &mut off);
+            let w = Wait { until, fail, timeout: Some(slice), pid: self.read_pid(vm), progress: true, events_file: None };
+            let serial = self.st(&format!("{}.serial.log", vm));
+            let o = match self.rec.as_mut().filter(|_| live) {
+                Some(rec) => w.run_with(&serial, &mut off, &mut |_, line| rec.guest(vm, line)),
+                None => w.run(&serial, &mut off),
+            };
             self.offsets.insert(vm.to_string(), off);
             if o == Outcome::Interrupted {
                 return Err(self.interrupted());
@@ -1623,6 +1657,11 @@ impl MultiLab {
                 restarts += 1;
                 log(&format!("  {} rebooted: starting a fresh QEMU on its disk", vm));
                 self.restart_vm(vm)?;
+                end = Instant::now() + Duration::from_secs_f64(timeout.max(0.0));
+                continue;
+            }
+            if o == Outcome::Timeout && feeding && Instant::now() < end {
+                self.feed_steps();
                 continue;
             }
             return Ok(o);
@@ -1874,6 +1913,8 @@ impl MultiLab {
         }
         self.clear_discs(names);
         self.offsets.clear();
+        self.feed.clear();
+        self.held.clear();
         let mut order = names.to_vec();
         order.sort_by_key(|n| if self.vm(n).role == Role::Dc { 0 } else { 1 });
         for (i, name) in order.iter().enumerate() {
@@ -1882,6 +1923,7 @@ impl MultiLab {
         if let Some(dc) = self.dc_name().filter(|d| names.contains(d)) {
             self.wait_ev(&dc, "LAB_DC_READY", "LAB_FAIL,ERROR", "domain controller")?;
             ok("DC ready");
+            self.now_up(&dc);
         }
         for m in self.member_names().iter().filter(|m| names.contains(m)) {
             if may_reset {
@@ -1891,9 +1933,82 @@ impl MultiLab {
             }
             self.wait_ev(m, "LAB_CLIENT_READY", "LAB_FAIL,ERROR", m)?;
             ok(&format!("{} ready", m));
+            self.now_up(m);
         }
         self.store_license(names);
         Ok(())
+    }
+
+    /// Machine VM of a test is up: its guest starts its steps now, so the waits for the
+    /// other machines read it too.
+    fn now_up(&mut self, vm: &str) {
+        if self.rec.is_some() && self.vm(vm).has_steps() && !self.feed.iter().any(|v| v == vm) {
+            self.feed.push(vm.to_string());
+        }
+    }
+
+    /// Read the machines that are up as far as their guests wrote ([`MultiLab::read_steps`]).
+    /// A machine whose run ended is left for run_steps.
+    fn feed_steps(&mut self) {
+        for vm in self.feed.clone() {
+            if let Some(o) = self.read_steps(&vm) {
+                self.feed.retain(|v| *v != vm);
+                self.held.insert(vm, o);
+            }
+        }
+    }
+
+    /// Read machine VM's serial log from where the last wait stopped to its end, now, through
+    /// the test's record; each LAB_STEP is reported as run_steps does. Stops at the end of
+    /// the machine's run (LAB_RUN_DONE, LAB_FAIL, ERROR) and returns it.
+    fn read_steps(&mut self, vm: &str) -> Option<Outcome> {
+        let serial = self.st(&format!("{}.serial.log", vm));
+        let mut off = self.offsets.get(vm).copied().unwrap_or(0);
+        let mut end = None;
+        serialwait::read_now(&serial, &mut off, &mut |ev, line| {
+            let shown = self.rec.as_mut().is_some_and(|r| r.guest(vm, line));
+            if !shown && ev != "OUTPUT" {
+                eprintln!("  [guest] {}", line);
+            }
+            match ev {
+                "LAB_STEP" => self.end_step(vm, line),
+                "LAB_RUN_DONE" => end = Some(Outcome::Until(line.to_string())),
+                "LAB_FAIL" | "ERROR" => end = Some(Outcome::Fail(line.to_string())),
+                _ => {}
+            }
+            end.is_some()
+        });
+        self.offsets.insert(vm.to_string(), off);
+        end
+    }
+
+    /// A test broke off: what the machines VMS wrote up to now is read, so the steps that
+    /// ended are kept as such.
+    fn read_steps_left(&mut self, vms: &[String]) {
+        for vm in vms {
+            if !self.held.contains_key(vm) {
+                self.read_steps(vm);
+            }
+        }
+        if let Some(rec) = self.rec.as_mut() {
+            rec.flush_all(None);
+        }
+    }
+
+    /// Boot the test's lab and run its steps into RES ([`MultiLab::run_test`]). When the boot
+    /// fails, the steps that the machines already up ran are kept.
+    fn boot_and_test(&mut self, res: &Path) -> Result<(i32, Vec<StepResult>)> {
+        let names = self.vm_names();
+        if let Err(e) = self.boot_and_wait(&names, true) {
+            // every machine with steps, not only those seen ready: the members are waited for
+            // one after another, and a later one may be running its steps while an earlier
+            // one fails. Each boot starts a new serial log, so offset 0 is this boot's start.
+            self.feed.clear();
+            let with_steps: Vec<String> = self.vms.iter().filter(|v| v.has_steps()).map(|v| v.name.clone()).collect();
+            self.read_steps_left(&with_steps);
+            return Err(e);
+        }
+        self.run_test(res)
     }
 
     /// Run a test's steps on the booted lab and write the results into RES; returns 0 when
@@ -1903,7 +2018,11 @@ impl MultiLab {
         let config_name = config.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         self.warn_old_worker();
         log(&format!("running {} (steps on {} machine(s))", config_name, self.vms.iter().filter(|v| v.has_steps()).count()));
+        self.record_event("ready", json!({}));
         let r = self.run_steps();
+        if let Some(rec) = self.rec.as_mut() {
+            rec.flush_all(None);
+        }
         // each machine's output into <run>/<machine>/, also after a failure
         for v in &self.vms {
             if !v.has_steps() {
@@ -1924,7 +2043,55 @@ impl MultiLab {
         Ok((status, steps))
     }
 
-    /// `<run>/result.json`: every step with machine, user, exit, expect, duration.
+    /// Start the test's record in RES: result.json with status "running", events.jsonl with
+    /// test_start and the steps planned.
+    fn begin_record(&mut self, res: &Path) {
+        let rec = testrec::TestRec::new(res, &self.run_vars);
+        let mut planned: Vec<(&str, i64, serde_json::Value)> = Vec::new();
+        for v in &self.vms {
+            for (n, s) in &v.steps {
+                let (who, _, _) = self.step_identity(v, s);
+                let script = labdef::mask_secrets(&self.run_vars, &s.run);
+                planned.push((
+                    &v.name,
+                    *n,
+                    json!({ "machine": v.name, "n": n, "as": who, "script": script, "expect_exit": s.expect_exit }),
+                ));
+            }
+        }
+        planned.sort_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(&b.1)));
+        let inst = self.instance();
+        let config = self.config.as_ref().and_then(|c| c.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let steps: Vec<serde_json::Value> = planned.into_iter().map(|p| p.2).collect();
+        rec.event("test_start", json!({ "id": inst.id, "lab": inst.lab, "config": config, "run_id": self.run_id, "steps": steps }));
+        self.rec = Some(rec);
+        self.ended.clear();
+        self.write_result(res, "running", Vec::new());
+    }
+
+    /// One line in the test's events.jsonl (none outside a test).
+    fn record_event(&self, event: &str, fields: serde_json::Value) {
+        if let Some(rec) = &self.rec {
+            rec.event(event, fields);
+        }
+    }
+
+    /// The steps to keep when a test breaks off: those that ended, and those that started and
+    /// did not end (`exit: "unfinished"`).
+    fn kept_steps(&self) -> Vec<StepResult> {
+        let expect = |vm: &str, n: i64| {
+            self.vms
+                .iter()
+                .find(|v| v.name == vm)
+                .and_then(|v| v.steps.iter().find(|(i, _)| *i == n))
+                .map(|(_, s)| s.expect_exit)
+                .unwrap_or(0)
+        };
+        self.rec.as_ref().map(|r| r.with_unfinished(expect)).unwrap_or_default()
+    }
+
+    /// `<run>/result.json`: every step with machine, user, exit, expect, duration. Written
+    /// whole each time (a temporary file renamed over it).
     fn write_result(&self, res: &Path, status: &str, steps: Vec<StepResult>) {
         let config = self.config.clone().unwrap_or_default();
         let config_name = config.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1941,34 +2108,54 @@ impl MultiLab {
             steps,
         };
         if let Ok(j) = serde_json::to_string_pretty(&summary) {
-            let _ = write_file(&res.join("result.json"), format!("{}\n", j));
+            let _ = envs::write_atomic(&res.join("result.json"), format!("{}\n", j).as_bytes());
         }
     }
 
     /// Wait for every machine-with-steps to reach LAB_RUN_DONE, reporting LAB_STEP lines as
     /// they arrive. The machines run concurrently, so poll each in a short round-robin slice.
+    /// A step that runs again (the machine rebooted) is listed once, with its last run.
     fn run_steps(&mut self) -> Result<(i32, Vec<StepResult>)> {
-        let mut pending: Vec<String> = self.vms.iter().filter(|v| v.has_steps()).map(|v| v.name.clone()).collect();
-        if pending.is_empty() {
+        self.feed.clear();
+        let with_steps: Vec<String> = self.vms.iter().filter(|v| v.has_steps()).map(|v| v.name.clone()).collect();
+        if with_steps.is_empty() {
             ok("no steps");
             return Ok((0, Vec::new()));
         }
-        let mut status = 0;
-        let mut results: Vec<StepResult> = Vec::new();
+        if let Err(e) = self.wait_steps(with_steps.clone()) {
+            self.read_steps_left(&with_steps);
+            return Err(e);
+        }
+        // stable order: by machine, then step number
+        let mut results = self.ended.clone();
+        results.sort_by(|a, b| a.machine.cmp(&b.machine).then(a.n.cmp(&b.n)));
+        let status = if results.iter().all(|r| r.ok) { 0 } else { 1 };
+        Ok((status, results))
+    }
+
+    /// [`MultiLab::run_steps`]' wait on the machines PENDING.
+    fn wait_steps(&mut self, mut pending: Vec<String>) -> Result<()> {
         while !pending.is_empty() {
             let mut still = Vec::new();
             for vm in pending.clone() {
                 if Instant::now() >= self.deadline {
                     return Err(self.fail(&vm, Outcome::Timeout, "config run"));
                 }
-                // a short slice per machine so all progress roughly together
-                match self.serial_wait(&vm, &["LAB_RUN_DONE", "LAB_STEP"], &["LAB_FAIL", "ERROR"], 2.0)? {
+                // what was read while the others booted first, then a short slice per
+                // machine so all progress roughly together
+                let o = match self.held.remove(&vm) {
+                    Some(o) => o,
+                    None => self.serial_wait_in(&vm, &["LAB_RUN_DONE", "LAB_STEP"], &["LAB_FAIL", "ERROR"], 2.0, true)?,
+                };
+                match o {
                     Outcome::Until(line) if line.contains("LAB_RUN_DONE") => {
                         ok(&format!("[{}] all steps done", vm));
+                        let n = outputs::parse_event(&line).and_then(|e| e.get("steps").and_then(util::py_int));
+                        self.record_event("machine_done", json!({ "machine": vm, "steps": n }));
                     }
                     Outcome::Until(line) => {
                         // a LAB_STEP line: report it, keep waiting on this machine
-                        results.push(self.report_step(&vm, &line, &mut status));
+                        self.end_step(&vm, &line);
                         still.push(vm);
                     }
                     Outcome::Timeout => {
@@ -1980,13 +2167,23 @@ impl MultiLab {
             }
             pending = still;
         }
-        // stable order: by machine, then step number
-        results.sort_by(|a, b| a.machine.cmp(&b.machine).then(a.n.cmp(&b.n)));
-        Ok((status, results))
+        Ok(())
     }
 
-    /// Report one LAB_STEP line and return its record; mark the run failed if exit != expect_exit.
-    fn report_step(&self, vm: &str, line: &str, status: &mut i32) -> StepResult {
+    /// A LAB_STEP line of VM: reported, into the test's record and the steps that ended (in
+    /// place of an earlier run of the same step).
+    fn end_step(&mut self, vm: &str, line: &str) {
+        if let Some(rec) = self.rec.as_mut() {
+            rec.flush_all(Some(vm));
+        }
+        let r = self.report_step(vm, line);
+        self.ended.retain(|s| !(s.machine == r.machine && s.n == r.n));
+        self.ended.push(r.clone());
+        self.step_done(r);
+    }
+
+    /// Report one LAB_STEP line and return its record (`ok`: exit is expect_exit).
+    fn report_step(&self, vm: &str, line: &str) -> StepResult {
         let ev = outputs::parse_event(line);
         let g = |k: &str| ev.as_ref().and_then(|e| e.get(k)).unwrap_or("").to_string();
         let (n, script, exit) = (g("n"), labdef::mask_secrets(&self.run_vars, &g("script")), g("exit"));
@@ -1999,7 +2196,6 @@ impl MultiLab {
             ok(&format!("[{} {}] {} -> exit {}", vm, who, script, exit));
         } else {
             err(&format!("[{} {}] {} -> exit {} (want {})", vm, who, script, exit, expect));
-            *status = 1;
         }
         StepResult {
             machine: vm.to_string(),
@@ -2011,6 +2207,14 @@ impl MultiLab {
             secs: g("secs").parse().unwrap_or(0.0),
             ok: ok_exit,
         }
+    }
+
+    /// A step ended: into the test's record, and result.json written again.
+    fn step_done(&mut self, r: StepResult) {
+        let Some(rec) = self.rec.as_mut() else { return };
+        rec.step_end(r);
+        let (dir, steps) = (rec.dir.clone(), rec.finished());
+        self.write_result(&dir, "running", steps);
     }
 
     fn step_keeps_running(&self, vm: &str, n: &str) -> bool {

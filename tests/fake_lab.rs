@@ -13,14 +13,20 @@
 //!     file. [`disk_content`] is a machine's disk as the guest would see it (the whole chain).
 //!
 //! Scripts on a mounted folder steer the fake guest: a file containing FAKE_EXIT=N exits N,
-//! FAKE_LAB_FAIL makes the guest report LAB_FAIL, FAKE_HANG stops the guest (a step) or
-//! runs until the request's timeout or a cancel (a `wtl exec`), FAKE_CRASH kills the VM, and
-//! FAKE_SHOW_DISK adds the content keys of the disk the guest runs on to its output. A name
-//! without a drive is a cmd built-in when the control disc's lab.ps1 lists it in $LabBuiltins,
-//! else a program on the PATH, except a name starting with `nosuch` (not on the PATH: the
-//! launch fails as in lab.ps1's Resolve-LabRun). FAKE_VNC_STEAL=1 in the environment takes
-//! the asked VNC display before the fake QEMU binds it (another program won the race), so
-//! `-vnc ...,to=N` must move on.
+//! FAKE_LAB_FAIL makes the guest report LAB_FAIL, FAKE_HANG stops the guest after the step's
+//! output (a step) or runs until the request's timeout or a cancel (a `wtl exec`), FAKE_CRASH
+//! kills the VM, FAKE_SHOW_DISK adds the content keys of the disk the guest runs on to its
+//! output, FAKE_SLOW_OUTPUT sends a step's output a line at a time, FAKE_SLEEP_MS=N (default
+//! 1000) apart, before its LAB_STEP, and FAKE_STDERR gives a step a stderr stream. Each step
+//! starts with LAB_STEP_START, except with FAKE_NO_STEP_START=1 in the environment (an old
+//! guest). FAKE_REBOOT_ONCE reboots the machine half way through the step's output, the first
+//! time, and its guest runs every step again. FAKE_MEMBER_LATE=<machine> in the environment
+//! makes that member 3 s late to be ready, FAKE_MEMBER_FAIL=<machine> also fails it then
+//! (LAB_FAIL). A name without a drive is a cmd built-in when the control disc's lab.ps1 lists it
+//! in $LabBuiltins, else a program on the PATH, except a name starting with `nosuch` (not on
+//! the PATH: the launch fails as in lab.ps1's Resolve-LabRun). FAKE_VNC_STEAL=1 in the
+//! environment takes the asked VNC display before the fake QEMU binds it (another program won
+//! the race), so `-vnc ...,to=N` must move on.
 
 use base64::Engine;
 use serde_json::{json, Value};
@@ -790,6 +796,15 @@ impl Guest {
             return Ok(());
         }
         self.emit(&format!("WTL LAB_START role=member machine={} phase=ready user={}", machine, user));
+        // FAKE_MEMBER_LATE / FAKE_MEMBER_FAIL=<machine>: that member is 3 s late (with FAIL,
+        // then it reports LAB_FAIL and is never ready)
+        let named = |k: &str| std::env::var(k).is_ok_and(|v| v == machine);
+        if named("FAKE_MEMBER_LATE") || named("FAKE_MEMBER_FAIL") {
+            std::thread::sleep(Duration::from_millis(3000));
+        }
+        if named("FAKE_MEMBER_FAIL") {
+            return Err(format!("{}: the domain join failed (FAKE_MEMBER_FAIL)", machine));
+        }
         self.emit(&format!("WTL LAB_CLIENT_READY user={} machine={} computer={}", user, machine, host));
         self.license(&machine);
         if cfg.get("run").map(|r| !r.is_null()).unwrap_or(false) {
@@ -962,6 +977,39 @@ impl Guest {
         }
     }
 
+    /// Send step N's output OUT as OUTPUT chunks of 768 bytes (then OUTPUT_END with END). With
+    /// FAKE_SLOW_OUTPUT in the program (TEXT): one chunk per line, FAKE_SLEEP_MS=N (default
+    /// 1000) apart, as a guest sends what a running program writes. With FAKE_STDERR: a
+    /// `step<n>err` stream too.
+    fn send_step_output(&mut self, n: i64, out: &[u8], text: &str, end: bool) {
+        let chunks: Vec<&[u8]> = if text.contains("FAKE_SLOW_OUTPUT") {
+            out.split_inclusive(|b| *b == b'\n').flat_map(|l| l.chunks(768)).collect()
+        } else {
+            out.chunks(768).collect()
+        };
+        let pause = text
+            .split("FAKE_SLEEP_MS=")
+            .nth(1)
+            .and_then(|r| r.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok())
+            .unwrap_or(1000);
+        for (seq, chunk) in chunks.iter().enumerate() {
+            if seq > 0 && text.contains("FAKE_SLOW_OUTPUT") {
+                std::thread::sleep(Duration::from_millis(pause));
+            }
+            self.emit(&format!("WTL OUTPUT stream=step{}out seq={} | {}", n, seq, b64encode(chunk)));
+        }
+        let err: &[u8] = if text.contains("FAKE_STDERR") { b"to stderr\r\n" } else { b"" };
+        if !err.is_empty() {
+            self.emit(&format!("WTL OUTPUT stream=step{}err seq=0 | {}", n, b64encode(err)));
+        }
+        if end {
+            self.emit(&format!("WTL OUTPUT_END stream=step{}out bytes={} sent={} truncated=0", n, out.len(), out.len()));
+            if !err.is_empty() {
+                self.emit(&format!("WTL OUTPUT_END stream=step{}err bytes={} sent={} truncated=0", n, err.len(), err.len()));
+            }
+        }
+    }
+
     /// Run this machine's steps (fmt=multi): mount each disc, run each step, report the exit
     /// the step's script asks for (FAKE_EXIT=N, else 0), with machine= on every event.
     fn run_multi_steps(&mut self, m: &Machine, cfg: &Value, machine: &str) -> Result<(), String> {
@@ -989,6 +1037,12 @@ impl Guest {
             let who = if !s(&st, "as_").is_empty() { s(&st, "as_") } else { s(&st, "as") }.to_string();
             let path = s(&st, "path").to_string();
             let script = wtl_value(&path);
+            // the step's start, before its program is looked up (as lab.ps1); an old guest
+            // (FAKE_NO_STEP_START) does not send it
+            if std::env::var_os("FAKE_NO_STEP_START").is_none() {
+                let wait = st.get("wait").and_then(Value::as_i64).unwrap_or(60);
+                self.emit(&format!("WTL LAB_STEP_START machine={} as={} n={} script={} timeout={}", machine, who, n, script, wait));
+            }
             // a path with a drive, else a cmd built-in or a program on the PATH (no drive)
             let drive = path.len() > 2 && path.as_bytes()[1] == b':';
             let content: Option<Vec<u8>> = if !drive {
@@ -1018,7 +1072,10 @@ impl Guest {
                 continue;
             };
             let text = String::from_utf8_lossy(&content).into_owned();
+            let out = format!("ran {} as {} on {}\r\n{}{}", path, who, machine, text, show_disk(&text)).into_bytes();
             if text.contains("FAKE_HANG") {
+                // what the program wrote before it hung is sent; its end never comes
+                self.send_step_output(n, &out, &text, false);
                 return Ok(());
             }
             if text.contains("FAKE_CRASH") {
@@ -1028,16 +1085,28 @@ impl Guest {
             if text.contains("FAKE_LAB_FAIL") {
                 return Err(format!("{}: step {} blew up (line 42)", machine, n));
             }
+            if text.contains("FAKE_REBOOT_ONCE") && DISK.get().is_some_and(|d| !disk_content(d).contains_key("fake.rebooted")) {
+                // half of its output (the last line not ended), then the machine reboots and
+                // its guest runs every step again
+                let half = &out[..out.len() - 3];
+                for (seq, chunk) in half.chunks(16).enumerate() {
+                    self.emit(&format!("WTL OUTPUT stream=step{}out seq={} | {}", n, seq, b64encode(chunk)));
+                }
+                if let Some(d) = DISK.get() {
+                    disk_append(d, "fake.rebooted", "1");
+                }
+                self.emit("WTL LAB_REBOOT | the step rebooted the machine");
+                self.raw("garbage after reboot \u{0}\r\n");
+                self.emit(&format!("WTL AGENT_START os=fake build=17763 machine={}", machine));
+                self.emit(&format!("WTL LAB_CLIENT_READY machine={}", machine));
+                return self.run_multi_steps(m, cfg, machine);
+            }
             let code = text
                 .split("FAKE_EXIT=")
                 .nth(1)
                 .map(|r| r.chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect::<String>())
                 .unwrap_or_else(|| "0".into());
-            let out = format!("ran {} as {} on {}\r\n{}{}", path, who, machine, text, show_disk(&text)).into_bytes();
-            for (seq, chunk) in out.chunks(768).enumerate() {
-                self.emit(&format!("WTL OUTPUT stream=step{}out seq={} | {}", n, seq, b64encode(chunk)));
-            }
-            self.emit(&format!("WTL OUTPUT_END stream=step{}out bytes={} sent={} truncated=0", n, out.len(), out.len()));
+            self.send_step_output(n, &out, &text, true);
             self.emit(&format!("WTL LAB_STEP machine={} as={} n={} script={} exit={} secs=0.4", machine, who, n, script, code));
         }
         self.emit(&format!(
@@ -1488,6 +1557,8 @@ fn driver(args: &[String]) -> i32 {
     include!("fake_lab/fix2_swap.rs");
     include!("fake_lab/fix2_state.rs");
     include!("fake_lab/mcp.rs");
+    include!("fake_lab/progress.rs");
+    include!("fake_lab/jobs.rs");
 
     let leaks = cx.live_fakes();
     if !leaks.is_empty() {

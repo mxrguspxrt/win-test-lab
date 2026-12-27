@@ -1704,7 +1704,10 @@ fn new_run_dir(state: &Path, kind: &str, lab_id: &str) -> Result<(String, PathBu
         let id = if n == 1 { base.clone() } else { format!("{}-{}", base, n) };
         let p = dir.join(&id);
         match std::fs::create_dir(&p) {
-            Ok(()) => return Ok((id, p)),
+            Ok(()) => {
+                crate::jobrec::set_run_dir(&p);
+                return Ok((id, p));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e).with_context(|| format!("cannot create {}", p.display())),
         }
@@ -1757,9 +1760,9 @@ pub fn test(config: &Path, lab: Option<&str>, mode: TestMode, o: &RunOpts) -> Re
     let (id, res) = new_run_dir(&l.state, "test", &l.instance().id)?;
     l.run_id = id.clone();
     l.set_last_run(&format!("runs/test/{}", id));
+    l.begin_record(&res);
     log(&format!("{}: booting {} machines from the saved state", l.what(), l.vms.len()));
-    let names = l.vm_names();
-    let r = l.boot_and_wait(&names, true).and_then(|_| l.run_test(&res));
+    let r = l.boot_and_test(&res);
     let code = finish_test(&l, &res, r);
     l.touch_use();
     prune_results(&l.state, "test", 20, true);
@@ -1770,22 +1773,30 @@ pub fn test(config: &Path, lab: Option<&str>, mode: TestMode, o: &RunOpts) -> Re
     Ok(code)
 }
 
-/// Write a test's result.json and report it; returns the exit code.
+/// Write a test's result.json and report it; returns the exit code. A test that broke off
+/// keeps the steps that ended and those that started (`exit: "unfinished"`).
 fn finish_test(l: &MultiLab, res: &Path, r: Result<(i32, Vec<StepResult>)>) -> i32 {
-    match r {
+    let (status, code, steps) = match r {
         Ok((status, steps)) => {
-            l.write_result(res, if status == 0 { "ok" } else { "failed" }, steps);
+            let n = steps.len();
+            let word = if status == 0 { "ok" } else { "failed" };
+            l.write_result(res, word, steps);
             let config = l.config.as_ref().and_then(|c| c.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             eprintln!("  config: {}  ->  {}", config, if status == 0 { "ALL STEPS OK" } else { "A STEP FAILED" });
             eprintln!("  results: {} (per machine: <name>/step*.txt, screen.png; result.json = summary)", res.display());
-            status
+            (word, status, n)
         }
         Err(e) => {
-            l.write_result(res, error_status(&e), Vec::new());
+            let steps = l.kept_steps();
+            let n = steps.len();
+            let word = error_status(&e);
+            l.write_result(res, word, steps);
             eprintln!("  results: {}", res.display());
-            exit_code(Err(e))
+            (word, exit_code(Err(e)), n)
         }
-    }
+    };
+    l.record_event("test_end", json!({ "status": status, "exit_code": code, "steps": steps }));
+    code
 }
 
 /// `wtl test --throwaway`: the steps in a temporary lab on the saved state of F, deleted
@@ -1821,10 +1832,11 @@ fn test_throwaway(f: &Found, cpath: PathBuf, run: Run, o: &RunOpts) -> Result<i3
         l.run_id = id.clone();
         l.results = Some(res.clone());
         src.set_last_run(&format!("runs/test/{}", id));
+        l.begin_record(&res);
         log(&format!("{}: booting {} machines in a throwaway copy of its saved state", src.what(), l.vms.len()));
-        let names = l.vm_names();
-        let r = l.boot_and_wait(&names, true).and_then(|_| l.run_test(&res));
+        let r = l.boot_and_test(&res);
         let code = finish_test(&l, &res, r);
+        let names = l.vm_names();
         // the guests' evaluation reports belong to the lab tested (the same Windows installs)
         l.store_license(&names);
         for vm in &names {
@@ -1849,7 +1861,7 @@ fn test_throwaway(f: &Found, cpath: PathBuf, run: Run, o: &RunOpts) -> Result<i3
 }
 
 /// Keep the newest KEEP results in `<state>/runs/<kind>/` (and with `keep_failed` the newest
-/// one whose status is not "ok"); delete the others.
+/// one whose status is not "ok" or "running"); delete the others.
 fn prune_results(state: &Path, kind: &str, keep: usize, keep_failed: bool) {
     let dir = state.join("runs").join(kind);
     let Ok(rd) = std::fs::read_dir(&dir) else { return };
@@ -1866,11 +1878,12 @@ fn prune_results(state: &Path, kind: &str, keep: usize, keep_failed: bool) {
     if runs.len() <= keep {
         return;
     }
+    // a test still running (or one that died without its end) is not a failed one
     let failed = |p: &Path| {
         std::fs::read_to_string(p.join("result.json"))
             .ok()
             .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .is_some_and(|v| v["status"].as_str() != Some("ok"))
+            .is_some_and(|v| !matches!(v["status"].as_str(), Some("ok" | "running")))
     };
     let newest_failed = if keep_failed { runs.iter().find(|p| failed(p)).cloned() } else { None };
     let mut gone = 0;
@@ -2336,5 +2349,30 @@ pub fn exec(f: &Found, config: Option<(PathBuf, Run)>, on: Option<&str>, x: &Exe
                 EXIT_ERROR
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_keeps_the_newest_failed_not_a_running_one() {
+        let st = std::env::temp_dir().join(format!("wtl-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&st);
+        let dir = st.join("runs/test");
+        // 5 runs, oldest first: failed, ok, ok, running, ok
+        let runs = ["failed", "ok", "ok", "running", "ok"];
+        for (i, status) in runs.iter().enumerate() {
+            let p = dir.join(format!("20260101-00000{}-x", i));
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("result.json"), format!("{{\"status\": \"{}\"}}", status)).unwrap();
+        }
+        prune_results(&st, "test", 3, true);
+        let mut left: Vec<String> =
+            std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["20260101-000000-x", "20260101-000002-x", "20260101-000003-x", "20260101-000004-x"]);
+        let _ = std::fs::remove_dir_all(&st);
     }
 }

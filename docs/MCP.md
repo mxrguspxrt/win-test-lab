@@ -15,9 +15,9 @@ machines, save, copy and reset them, with typed tools instead of a shell.
 ## Which one: stdio or HTTP
 
 - **One agent on this machine: `--stdio`.** The agent starts the server and stops it; there is
-  no port, so nothing else can reach it. The jobs it starts belong to that process: if the
-  agent restarts, running commands still finish, but the new server does not know them (their
-  output files stay, see [Jobs](#jobs)).
+  no port, so nothing else can reach it. If the agent restarts, running commands still
+  finish, and the new server finds them in their records (see [Jobs](#jobs)); only cancelling
+  one it did not start is limited.
 - **HTTP**, when the server should outlive the agent's sessions, several clients should share
   it and see the same jobs, or the agent runs on another machine (`--ip`, `--allow`).
 
@@ -59,7 +59,7 @@ Claude Desktop (`claude_desktop_config.json`), or any client that starts stdio s
 | `exec` | `wtl exec` | one command on a machine; its stdout, exit code (stderr in the log) |
 | `run_test` | `wtl test` | a run file's steps, pass or fail |
 | `build_image` | `wtl build-image` | install one base image |
-| `list_jobs` | | the jobs this server started |
+| `list_jobs` | | every job: this server's, other and earlier servers', the terminal's |
 | `job_status` | | a job's state, output and log (waits for it) |
 | `cancel_job` | | stop a job and what it started, as Ctrl-C would (`force`: at once) |
 
@@ -78,17 +78,17 @@ the server and the call waits for it up to `wait` seconds (20 or 25 by default, 
 seconds many clients give up after; at most 3600).
 A command that ends in time is answered with its result:
 
-    wtl exec --lab=office --on=PC1 --run=X:/smoke.exe: done, exit 0 (12.4s), job 4-kqzt
+    wtl exec --lab=office --on=PC1 --run=X:/smoke.exe: done, exit 0 (12.4s), job 20261227-131322-4711
     --- output ---
     ...
     --- log ---
     ...
 
 The same is in `structuredContent`: `job`, `state` (`running`, `done`, `failed`,
-`cancelled`), `exit_code`, `output` (the command's stdout: an `exec`'s program output,
+`cancelled`, `lost`), `exit_code`, `output` (the command's stdout: an `exec`'s program output,
 `copy_thin`'s new name; parsed into `result` when it is JSON, as for `list_labs` and
 `lab_status`), `log` (the end of wtl's progress log, stderr) and the files both are in. A
-failed or cancelled job is an error result (`isError`), with the exit code wtl gives on the
+failed, cancelled or lost job is an error result (`isError`), with the exit code wtl gives on the
 command line (`wtl --help`: 1 a step failed, 2 error, 3 timeout; `exec`: the command's own).
 
 A command still running when `wait` is up (a build takes 10 minutes to hours, a start
@@ -96,10 +96,44 @@ minutes) is answered with `state: running` and its job id; `job_status` with tha
 again, and answers with the result once it has ended. Many clients give up on a call after a
 minute or so, which is why the defaults are short and the agent polls.
 
-Job output stays in `<runs>/mcp/<server start>-<pid>/<n>.out` and `<n>.log` (`wtl home` shows
-the runs folder); a server's folder is deleted 14 days after it started, once that server no
-longer runs. wtl's own locks keep jobs that touch the same lab from clashing: the second one is
-refused, as on the command line. At most 32 jobs run at once.
+wtl's own locks keep jobs that touch the same lab from clashing: the second one is refused, as
+on the command line. At most 32 jobs run at once.
+
+### Job records
+
+Every job has a folder `<runs>/jobs/<id>/` (`wtl home` shows the runs folder; the id is
+`<YYYYmmdd-HHMMSS>-<pid>`, `-2`, `-3`... for another in the same second):
+
+- `job.json`: `id`, `argv` and `command` (the `wtl` command line), `cwd`, `home`, `source`
+  (`mcp` or `terminal`; a job another one started has that one's), `tool`, `parent` (the job
+  that started it: a build's base-image install, whose output goes into the parent's log),
+  `pid`, `lab`, `config` and `image` as the command named them, `started`, `state`,
+  `ended`, `seconds`, `exit_code`, `cancelled`, `stdout` / `stderr` (the files below, or null)
+  and `run_dir` (a test's `runs/test/<id>/` or an exec's `runs/exec/<id>/`, with its
+  `result.json`);
+- `job.lock`: held by the job's `wtl` process for as long as it runs (always empty);
+- `stdout.txt` and `stderr.txt`: a job of `wtl mcp`, its output and wtl's log.
+
+The commands that change something get a record when they are typed in a terminal too
+(`build`, `rebuild`, `delete`, `start`, `stop`, `save`, `copy-thin`, `reset`, `set`, `test`,
+`exec`, `build-image`, and the 0.8.0 forms); `list`, `status`, `doctor` and the like only when
+`wtl mcp` runs them. A terminal job has no output files: its output went to the terminal, and
+`job_status` points at its `run_dir` instead.
+
+So the records are shared: `list_jobs` shows the jobs of this server, of other and earlier
+servers on the same home, and of the terminal, newest first, at most 200, without the jobs
+another job started. Its filters: `lab`, `state`, `source` (`mcp`, `terminal`) and
+`include_children`. `job_status` works for each of them (a job of another process is followed
+through its record, read every 500 ms). A job whose record says `running` while no process
+holds its lock is **lost**: its `wtl` ended without recording how (it was killed, crashed, or
+the host went down). A record whose `job.lock` cannot be probed at all (not readable, a file
+system without locks) is shown as lost too, but it is never deleted and `cancel_job` refuses
+it. Lost is an end state: `job_status` answers it at once.
+
+A record is deleted 14 days after its job ended (a lost one: after it started), and beyond
+the newest 1000; never while its job runs. `wtl mcp` checks at startup, the commands at most
+once an hour. Older versions kept a server's job output in `<runs>/mcp/<server start>-<pid>/`;
+those folders are deleted 14 days after that server started, once it no longer runs.
 
 Each job runs in its own process group. `cancel_job` interrupts the whole group, as Ctrl-C in a
 terminal would: wtl stops cleanly where it can, and the programs it waits for (a build's base
@@ -108,6 +142,17 @@ client going away) does not stop its jobs: they run to their end, and their outp
 the files. On a Windows host the interrupt is a CTRL_BREAK, which needs the server to have a
 console; a server started without one (by an app) ends the job's wtl process at once instead,
 as `force` always does there.
+
+`cancel_job` also stops a job this server did not start (another server's, an earlier one's,
+a terminal's), while its `wtl` holds its record's lock, which proves the pid is still that
+process: SIGTERM to that process alone, so it stops as on Ctrl-C (`force`: SIGKILL), not to
+the programs it started (a terminal `wtl build`'s base-image installs). On a Windows host that
+is a TerminateProcess, with no clean-up, so it is done only with `force`. The call then waits
+up to 10 s (or its `wait`, when longer) for that process to end, and records the end the process could
+not write itself (it was killed, or it does not catch SIGTERM): `cancelled`, exit 143 for
+SIGTERM, 137 for SIGKILL, 1 on Windows. A process that catches it stops as on Ctrl-C
+and writes its own end: `cancelled`, exit 130 for `wtl exec`, 2 for the other commands.
+A job that has already ended or is lost is left as it is: `cancel_job` only reports it.
 
 ## Security
 

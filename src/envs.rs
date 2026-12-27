@@ -124,14 +124,50 @@ pub fn save(state: &Path, e: &EnvFile) -> Result<()> {
 }
 
 /// Write a file so that a reader sees the old or the new content, never a part: a temporary
-/// file next to it, flushed, then renamed over it.
+/// file next to it, flushed, then renamed over it. If that fails, the temporary file is
+/// deleted.
 pub fn write_atomic(p: &Path, data: &[u8]) -> Result<()> {
     use std::io::Write;
     let tmp = p.with_extension(format!("tmp{}", std::process::id()));
     let mut f = std::fs::File::create(&tmp).with_context(|| format!("cannot write {}", tmp.display()))?;
-    f.write_all(data).and_then(|_| f.sync_all()).with_context(|| format!("cannot write {}", tmp.display()))?;
+    if let Err(e) = f.write_all(data).and_then(|_| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("cannot write {}", tmp.display()));
+    }
     drop(f);
-    std::fs::rename(&tmp, p).with_context(|| format!("cannot write {}", p.display()))
+    rename_retrying(&tmp, p, 10, std::time::Duration::from_millis(50), &busy).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        anyhow::Error::new(e).context(format!("cannot write {}", p.display()))
+    })
+}
+
+/// Whether a rename failed only because another program has the file open for now. On
+/// Windows a reader that opened it without delete sharing (a scanner, a GUI) blocks the
+/// rename until it lets go: a sharing violation (32) or access denied (5).
+fn busy(e: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(5) | Some(32))
+}
+
+/// Rename `from` over `to`; while that fails and `busy` says it is worth it, try again up
+/// to `tries` times, `pause` apart.
+fn rename_retrying(
+    from: &Path,
+    to: &Path,
+    tries: u32,
+    pause: std::time::Duration,
+    busy: &dyn Fn(&std::io::Error) -> bool,
+) -> std::io::Result<()> {
+    let mut n = 0;
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e) if n < tries && busy(&e) => {
+                n += 1;
+                std::thread::sleep(pause);
+            }
+            r => return r,
+        }
+    }
 }
 
 /// Every environment in the home, by name.
@@ -334,5 +370,50 @@ mod tests {
             assert!(check_computer_name(bad).is_err(), "{}", bad);
         }
         assert!(check_computer_name("CL1-EXP42").is_ok());
+    }
+
+    #[test]
+    fn atomic_write_retries_a_busy_rename() {
+        use std::cell::Cell;
+        use std::time::Duration;
+        let d = std::env::temp_dir().join(format!("wtl-envs-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (from, to) = (d.join("a.tmp"), d.join("a.json"));
+        // a folder that is not empty is in the way: every rename fails
+        std::fs::create_dir_all(to.join("x")).unwrap();
+        std::fs::write(&from, b"new").unwrap();
+        let n = Cell::new(0);
+        let count = |_: &std::io::Error| {
+            n.set(n.get() + 1);
+            true
+        };
+        assert!(rename_retrying(&from, &to, 3, Duration::from_millis(1), &count).is_err());
+        // asked after each failure but the last: four renames in all
+        assert_eq!(n.get(), 3);
+        // not busy: no second try
+        n.set(0);
+        let never = |_: &std::io::Error| {
+            n.set(n.get() + 1);
+            false
+        };
+        assert!(rename_retrying(&from, &to, 3, Duration::from_millis(1), &never).is_err());
+        assert_eq!(n.get(), 1);
+        // the reader lets go while it tries again: the rename then works
+        let gone = to.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            std::fs::remove_dir_all(&gone).unwrap();
+        });
+        rename_retrying(&from, &to, 50, Duration::from_millis(20), &|_| true).unwrap();
+        t.join().unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        // a write that fails leaves no temporary file behind
+        let blocked = d.join("b.json");
+        std::fs::create_dir_all(blocked.join("x")).unwrap();
+        assert!(write_atomic(&blocked, b"x").is_err());
+        let left: Vec<String> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert!(!left.iter().any(|n| n.contains("tmp")), "{:?}", left);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

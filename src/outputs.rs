@@ -120,6 +120,15 @@ pub fn decode(serial: &Path, res: &Path) -> Result<Value> {
                 see(&mut order, &s);
                 end.insert(s, ev.kv.clone());
             }
+            ("LAB_STEP_START", _) => {
+                // a step run again (its machine rebooted): only its last run's output counts
+                if let Some(n) = ev.get("n").and_then(py_int) {
+                    for s in [format!("step{}out", n), format!("step{}err", n)] {
+                        chunks.remove(&s);
+                        end.remove(&s);
+                    }
+                }
+            }
             ("PROC_EXIT", _) => {
                 exit_code = py_int(ev.get("code").unwrap_or(""));
                 secs = ev.get("secs").map(str::to_string);
@@ -245,6 +254,30 @@ mod tests {
              \"stderr_truncated\": false, \"step1out_bytes\": 2000, \"step1out_truncated\": false, \"step2err_bytes\": 9, \
              \"step2err_truncated\": true, \"missing_chunks\": 1}"
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn decode_a_step_run_again() {
+        let d = std::env::temp_dir().join(format!("wtl-outputs-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let mut log = String::new();
+        // the first run sent 3 chunks, then the machine rebooted; the second run sent 1
+        log += "WTL LAB_STEP_START machine=CL1 as=system n=1 script=a.bat timeout=60\r\n";
+        for (i, c) in [&b"old "[..], b"run ", b"hal"].iter().enumerate() {
+            log += &format!("WTL OUTPUT stream=step1out seq={} | {}\r\n", i, b64encode(c));
+        }
+        log += "WTL OUTPUT stream=step2out seq=0 | eA==\r\n";
+        log += "WTL LAB_STEP_START machine=CL1 as=system n=1 script=a.bat timeout=60\r\n";
+        log += &format!("WTL OUTPUT stream=step1out seq=0 | {}\r\n", b64encode(b"new\r\n"));
+        log += "WTL OUTPUT_END stream=step1out bytes=5 sent=5 truncated=0\r\n";
+        let serial = d.join("serial.log");
+        std::fs::write(&serial, log).unwrap();
+        decode(&serial, &d).unwrap();
+        assert_eq!(std::fs::read(d.join("step1out.txt")).unwrap(), b"new\r\n");
+        // another step's output stays
+        assert_eq!(std::fs::read(d.join("step2out.txt")).unwrap(), b"x");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

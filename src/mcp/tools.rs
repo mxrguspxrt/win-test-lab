@@ -348,9 +348,29 @@ pub fn all() -> Vec<Tool> {
         Tool {
             name: "list_jobs",
             title: "List jobs",
-            doc: "The jobs this server started (newest last): tool, command, state (running, done, failed, cancelled), exit code.",
+            doc: "Every job of this wtl home, newest first (at most 200): the ones this server and earlier or other wtl mcp \
+                  servers started, and the lab commands (build, start, test, exec, ...) run in a terminal. Each with its tool, \
+                  command, source (mcp or terminal), state (running, done, failed, cancelled; lost: its wtl ended without \
+                  recording how, e.g. killed), exit code, lab and result folder (run_dir).",
             kind: ListJobs,
-            params: vec![],
+            params: vec![
+                Param { name: "lab", flag: None, ty: Str, required: false, doc: "only the jobs of this lab (as the command named it)" },
+                Param {
+                    name: "state",
+                    flag: None,
+                    ty: Str,
+                    required: false,
+                    doc: "only the jobs in this state: running, done, failed, cancelled or lost",
+                },
+                Param { name: "source", flag: None, ty: Str, required: false, doc: "only the jobs from here: mcp or terminal" },
+                Param {
+                    name: "include_children",
+                    flag: None,
+                    ty: Bool,
+                    required: false,
+                    doc: "also the jobs another job started (a build's base-image installs); default false",
+                },
+            ],
             wait: 0,
             read_only: true,
             destructive: false,
@@ -359,7 +379,8 @@ pub fn all() -> Vec<Tool> {
         Tool {
             name: "job_status",
             title: "Job status",
-            doc: "A job's state, exit code, output and log; waits for it to finish up to wait seconds first.",
+            doc: "A job's state, exit code, output and log; waits for it to finish up to wait seconds first. Any job list_jobs \
+                  shows; one run in a terminal has no output here (it went to the terminal), but its result folder (run_dir).",
             kind: JobStatus,
             params: vec![
                 Param { name: "job", flag: None, ty: Str, required: true, doc: "the job id a tool call answered" },
@@ -381,7 +402,10 @@ pub fn all() -> Vec<Tool> {
             title: "Cancel a job",
             doc: "Stop a running job and what it started, as Ctrl-C in a terminal would: wtl stops cleanly where it can \
                   (an exec's command is stopped in the guest, a test's throwaway copy deleted). With force: at once, no \
-                  clean-up (Windows hosts: the wtl process only).",
+                  clean-up (Windows hosts: the wtl process only). A job this server did not start (another server's, a \
+                  terminal's) is stopped while it runs: its wtl process only, as SIGTERM; on a Windows host only with force. \
+                  Such a call waits up to 10 s (or wait, when longer) for that process to end, so its end is recorded. A job \
+                  that ended or is lost is left as it is.",
             kind: CancelJob,
             params: vec![
                 Param { name: "job", flag: None, ty: Str, required: true, doc: "the job id" },

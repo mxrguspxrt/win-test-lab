@@ -498,7 +498,7 @@ a key in `wtl.json` or the user config file (paths there are relative to that fi
 | Windows installers | `WTL_ISO_DIR` | `iso_dir` | `iso-files/` |
 | base images | `WTL_IMAGES_DIR` | `images_dir` | `images/` |
 | labs: saved state, unsaved changes, results, logs | `WTL_STATE_DIR` | `state_dir` | `labs/state/` |
-| image build scratch | `WTL_RUNS_DIR` | `runs_dir` | `runs/` |
+| image build scratch and job records (keep it while commands run) | `WTL_RUNS_DIR` | `runs_dir` | `runs/` |
 | Arm64 drivers | `WTL_DRIVERS_DIR` | `drivers_dir` | `drivers/` |
 
 ## Commands

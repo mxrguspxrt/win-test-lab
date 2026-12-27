@@ -352,7 +352,9 @@ WTL_OS=single-2022 WTL_BUILD_DIR=$PWD/out WTL_EXAMPLE_SECRET=s3cr3t wtl test --c
   `"args": "http://${WTL_HOST_CA1}/"` works in every copy.
 - **Secrets.** A `secret` variable is shown as `***` in `result.json`, in `wtl`'s output and in
   its error messages; once secret in a base file, it stays secret. The guest gets the real
-  value, so a script that prints it puts it in its step output. The value is also on the
+  value, so a script that prints it puts it in its step output files (the output lines
+  `wtl test` shows while a step runs have it as `***`, when the program writes it in UTF-8,
+  UTF-16 or the code page 1252, 850 or 437). The value is also on the
   machine's control disc in the lab's state folder while the lab exists (as the lab users'
   passwords are).
 - **Results.** `result.json` lists every variable with the value the run used.
@@ -389,12 +391,55 @@ its results with the lab it copied.
     result.json          the summary: lab (the original), environment (the lab tested: a
                          thin copy's own name) and its id, the machines' computer names,
                          config, run id (the folder's name), vars (a secret one as ***),
-                         status ok|failed|timeout|error, and one record per step: machine,
-                         user (system|logon|user), n, script, exit, expect_exit, secs, ok
+                         status ok|failed|timeout|error (running while the test runs), and
+                         one record per step, by machine then n: machine, user
+                         (system|logon|user), n, script, exit, expect_exit, secs, ok
+    events.jsonl         what happened, one JSON object a line (below)
     config.json          a copy of the run config (as written: ${...} and extends unresolved)
     <machine>/step1out.txt, step1err.txt, ...   each step's stdout / stderr
+    <machine>/stdout.txt, stderr.txt             empty (streams outside a step)
     <machine>/screen.png                         the machine's screen at the end
     <machine>/serial.log                         the full guest event log
+
+`result.json` is there from the start, with status `running` and no steps; it is written
+again after each step ends (still `running`) and when the test ends, each time whole (a
+temporary file renamed over it, so a reader never sees half a file). A step's `exit` is the
+program's exit code, `running` (`keep_running`, still running at its wait), `timeout` (it hit
+its own `wait` and was stopped), `launchfail` (it could not be started), or `unfinished`: the
+test broke off while the step ran (the test's time limit, the guest's `LAB_FAIL` / `ERROR`, a
+VM that went away, Ctrl-C, another error). Such a test has status `timeout` (its time limit)
+or `error`, keeps every step that ended (on every machine, as far as its guest had sent), and
+lists each one that started and did not end as `unfinished`, with `secs` since it started and
+`ok: false`. A machine runs its steps as soon as it is up, while the others still boot, so a
+test whose boot fails (a member that does not join or log on) keeps the steps the machines
+already up ran. A step that runs again (it rebooted the machine, and the guest runs the steps
+again) starts over: it is listed once, with its last run, and its output files hold that run. An older guest does not say when
+a step starts, so with it a step that did not end is not listed. A
+`result.json` still `running` after the test: `wtl` itself was killed.
+
+`events.jsonl` gets a line as each thing happens. Every line has `at` (local time with
+milliseconds, `2026-12-27T13:13:22.123+02:00`) and `event`, then:
+
+    test_start     id, lab, config, run_id (as in result.json), steps: the planned steps
+                   [{machine, n, as, script, expect_exit}] by machine then n
+    ready          (nothing more) every machine is up; a machine up before the others may
+                   have begun its steps already (their events come before this one)
+    step_start     machine, n, as, script: the guest started a step; again: true when it
+                   runs the step again (it starts over)
+    step_end       machine, n, as, script, exit, expect_exit, secs, ok: a step ended
+    machine_done   machine, steps: a machine's steps are all done (steps = how many)
+    guest          machine, name, fields {key: value}, text: any other guest event while the
+                   steps run (LAB_MOUNT, LAB_POLICY, LAB_FAIL, ...; never the OUTPUT chunks)
+    test_end       status (as in result.json), exit_code (wtl's), steps (how many listed)
+
+Secret values are `***` in it, as in result.json.
+
+While a step runs `wtl test` shows its output on stderr a line at a time as the guest sends
+it, prefixed with the machine and step number (`  [CL1 2] installing...`, stderr as
+`  [CL1 2 stderr] ...`), after a line `[CL1 system] X:\setup.bat: started (step 2)`, and
+writes it to `<machine>/step<n>out.txt` / `step<n>err.txt` as it comes. At the end those files
+are decoded once more from the serial log. Up to 256 KiB of each stream reaches the host. An
+older guest sends a step's output only when the step has ended: the same, just later.
 
 A lab keeps its newest 20 test results, and its newest failed one however old it is; older
 ones are deleted after a test, with a line that says so. `wtl exec` keeps each command's

@@ -35,6 +35,8 @@ For using the lab see [README.md](README.md) and [docs/CONFIG.md](docs/CONFIG.md
       src/mkiso.rs         ISO9660 + Joliet writer (control and mount discs) and reader
       src/oslist.rs        the OS table lib/oslist.conf
       src/sys.rs           process liveness / stop, detached spawn, Ctrl-C
+      src/jobrec.rs        job records: `<runs>/jobs/<id>/job.json` of each command run
+      src/mcp.rs, src/mcp/ `wtl mcp`: the MCP server, its tools and jobs
     schema/                generated JSON Schemas of the two formats (`wtl schema`)
     tests/fake_lab.rs      end-to-end suite: `wtl` against a fake QEMU + qemu-img (its parts in
                            tests/fake_lab/)
@@ -103,7 +105,7 @@ which Windows Setup installs on its own, and refuses to start an arm64 build wit
 | `WTL_ISO_DIR` | `<home>/iso-files` | installer ISOs |
 | `WTL_IMAGES_DIR` | `<home>/images` | base images `<os>.qcow2` (`<os>-dc` / `<os>-client` for a VHD import) |
 | `WTL_STATE_DIR` | `<home>/labs/state` | each lab's folder: its saved state, unsaved changes, logs and results ([Saved state](#saved-state)); `+wtl/` in it is `wtl`'s own |
-| `WTL_RUNS_DIR` | `<home>/runs` | base-image build scratch (`build-<image>/`) |
+| `WTL_RUNS_DIR` | `<home>/runs` | base-image build scratch (`build-<image>/`) and the job records (`jobs/<id>/`: `job.json`, `job.lock` while it runs, `wtl mcp`'s `stdout.txt` / `stderr.txt`); keep it while commands run, not on a tmpfs |
 | `WTL_DRIVERS_DIR` | `<home>/drivers` | virtio-win drivers for arm64 machines |
 | `WTL_QEMU`, `WTL_QEMU_IMG` | `qemu-system-x86_64`, `qemu-img` | the QEMU programs |
 | `WTL_QEMU_ARM64` | `qemu-system-aarch64` | the QEMU program for arm64 machines |
@@ -621,9 +623,24 @@ In the lab's folder (a throwaway test's go to the lab it copied):
 
     runs/test/<YYYYmmdd-HHMMSS>-<lab id>[-N]/   one test (its id: A test)
       result.json        status ok|failed|timeout|error, every step (machine, user, exit,
-                         expect, duration), the vars used (a secret one as ***)
+                         expect, duration), the vars used (a secret one as ***). Written
+                         when the test starts (status running, no steps), again after each
+                         step (still running), and at the end; each time whole (a temporary
+                         file renamed over it). A test that breaks off (its time limit,
+                         LAB_FAIL / ERROR, a VM gone, Ctrl-C, another error; also a boot
+                         that fails while some machines run their steps) keeps the steps
+                         that ended, as far as each guest sent, plus each step that started
+                         and did not end, with exit "unfinished" and secs since its start. A
+                         step run again (a reboot during the steps) is listed once: its last
+                         run. status running at
+                         the end: wtl itself was killed
+      events.jsonl       one JSON object a line as things happen ("at", "event", ...):
+                         test_start (with the planned steps), ready, step_start, step_end,
+                         machine_done, guest (any other guest event while the steps run,
+                         never OUTPUT chunks), test_end; see docs/CONFIG.md
       config.json        the run file
-      <machine>/         stepN{out,err}.txt (decoded), serial.log, screen.png
+      <machine>/         stepN{out,err}.txt (written as the output comes, then decoded
+                         again from the serial log at the end), serial.log, screen.png
     runs/exec/<YYYYmmdd-HHMMSS>-<id>/      one wtl exec
       stdout.txt, stderr.txt   its output, written as it arrives
       result.json        id, machine, as, program, args, started_at, status
@@ -632,9 +649,17 @@ In the lab's folder (a throwaway test's go to the lab it copied):
     last                 the newest test (a link, else a file naming it)
     <machine>-fail.png   the screen when a machine failed
 
-The newest 20 tests are kept, plus the newest one whose status is not `ok` however old, and
-the newest 20 exec results, counted apart. Older ones are deleted after the current result is
-written, with a summary line. 0.8.0 kept its runs in `runs/<id>/`; they are left alone.
+The newest 20 tests are kept, plus the newest one whose status is not `ok` (nor `running`)
+however old, and the newest 20 exec results, counted apart. Older ones are deleted after the
+current result is written, with a summary line. 0.8.0 kept its runs in `runs/<id>/`; they are left alone.
+
+Apart from the lab's results, every command that changes something (`build`, `rebuild`,
+`delete`, `start`, `stop`, `save`, `copy-thin`, `reset`, `set`, `test`, `exec`, `build-image`
+and the 0.8.0 forms; not `list`, `status`, `doctor`, `home`, `init`, `check-iso`, `schema`,
+`mcp`, `tool`) writes a job record, `<runs>/jobs/<id>/job.json` in the home's runs folder,
+when it starts and when it ends; a test's or exec's names its result folder (`run_dir`). Its
+fields and the lock that tells a running job from a lost one: [wtl mcp](#wtl-mcp). An error
+writing it never changes what the command does or its exit code (one warning line).
 
 ## Exit codes
 
@@ -707,18 +732,77 @@ errors with 200). There are no sessions: the jobs are the only state.
 
 A tool that runs a command builds its argv from its parameter table (`--flag=value`, so a value
 is never an option) and starts `<this program> ARGS` as a job, stdin null, stdout and stderr to
-`<runs>/mcp/<YYYYmmdd-HHMMSS>-<pid>/<n>.out|.log` (files, not pipes: QEMU outlives `wtl start`).
+`<runs>/jobs/<id>/stdout.txt|stderr.txt` (files, not pipes: QEMU outlives `wtl start`).
 A job is the leader of its own process group (`sys::new_group`; Windows:
 CREATE_NEW_PROCESS_GROUP), so the server's Ctrl-C does not reach it. A thread polls it
 (`try_wait`, 100 ms) and wakes the calls waiting on it; `cancel_job` sends SIGTERM to the group
 (wtl stops as on Ctrl-C, its `wtl build-image` children too) or SIGKILL (`force`); Windows:
-CTRL_BREAK_EVENT to the group, TerminateProcess without a console or with `force`. Job ids are
-`<n>-<4 letters from the pid and clock>`, so an id from an earlier server is not mistaken for
-a new job. Access: the peer must be loopback or in `--allow` (checked on accept); an `Origin`
+CTRL_BREAK_EVENT to the group, TerminateProcess without a console or with `force`. Access: the peer must be loopback or in `--allow` (checked on accept); an `Origin`
 must be this host (403), and with a loopback bind so must `Host` (`localhost` itself, a loopback
 address, the bound one). A request must arrive whole within 120 s; a batch holds at most 100
 messages. QEMU's user networking takes a guest's 10.0.2.2 to the host's 127.0.0.1, so a lab
 machine passes the loopback check: HTTP without a token is open to the labs' programs.
+
+**Job records** (`src/jobrec.rs`). A job's id is its folder `<runs>/jobs/<YYYYmmdd-HHMMSS>-<pid>`
+(made with `create_dir`; `-2`, `-3`... when it exists), so ids are unique across processes and
+sort by time. In it:
+
+- `job.json`, always replaced whole (a temporary file, synced, renamed over it): `format` 1,
+  `id`, `argv` (as typed, 0.8.0 forms too), `command`, `cwd`, `home`, `source`
+  (`terminal|mcp`), `tool`, `parent`, `pid`, `lab`, `config`, `image` (as given, not
+  resolved), `started`, `state` (`running|done|failed|cancelled`), `ended`, `seconds`,
+  `exit_code`, `cancelled`, `stdout`, `stderr`, `run_dir` (and `panicked: true` when a panic
+  unwound out of the command);
+- `job.lock`, empty, held exclusive by the command's process for its life. A reader that sees
+  `running` probes it with a shared `try_lock` on a read-only handle (`jobrec::lock_state`:
+  held, free or unknown). Free means the process ended without writing its end (killed,
+  `WTL_TEST_CRASH_AT`, power loss), reported as `lost` (never written). Unknown (it cannot be
+  opened or locked) is reported as `lost` too, but prune skips the record and `cancel_job`
+  refuses it. The OS drops the lock with the process, so there is no pid-reuse problem; files
+  are opened close-on-exec / non-inheritable, so QEMU and the LAN hub do not keep it. A probe
+  holds the lock for a moment, so the exclusive takers (`begin`, `finish_reaped`) try again
+  for up to 2 s (every 25 ms) before they give up;
+- `stdout.txt`, `stderr.txt`: a job of `wtl mcp`.
+
+`cli::main` calls `jobrec::begin` before the dispatch and `finish(code)` before
+`process::exit` (Drop runs only on a panic: `failed`). `state` is `cancelled` when wtl gave up
+on a Ctrl-C / SIGTERM (`jobrec::mark_cancelled`: exec's cancel paths, serialwait's
+`Interrupted`, the runner's `interrupted`) or the flag `sys::interrupted()` is still set; the
+exit code alone decides nothing (`wtl exec` passes a program's own 130 on). Else `done` for 0,
+`failed` for the rest. A command that never installs the Ctrl-C handler (`stop`, `save`, ...)
+dies of a SIGTERM and writes no end; `cancel_job` records it (below). `begin` reads and clears
+`WTL_JOB_DIR`, `WTL_JOB_TOOL`, `WTL_JOB_PARENT` and `WTL_JOB_SOURCE` (still one thread) and
+sets `WTL_JOB_PARENT=<id>` and `WTL_JOB_SOURCE=<its source>`, so a `wtl build-image` that
+`wtl build` starts records its parent and source and nothing it starts takes the record over.
+`WTL_JOB_DIR` is taken only when it looks like `<something>/jobs/<id>`; `WTL_JOB_SOURCE` only
+when it is `mcp` (else `terminal`). `job.json` is written with `envs::write_atomic`, whose
+rename is tried again (10 times, 50 ms apart) on a Windows sharing violation or access denied
+(a reader that opened it without delete sharing); on failure the temporary file is deleted. `wtl test` (`new_run_dir`) and `wtl exec` (its `runs/exec/<id>/`) report their
+folder into `run_dir` with `jobrec::set_run_dir`.
+
+`Jobs::start` makes the folder, `stdout.txt` / `stderr.txt` and the first `job.json`
+(`source: mcp`, `tool`, `pid: null`, `running`; a reader gives it 60 s to take the lock
+before calling it lost), then spawns the child with `WTL_JOB_DIR` and `WTL_JOB_TOOL`; the
+child's `begin` locks and rewrites it with its pid, keeping id, tool, start and files. Once the
+reaper sees the child end, the server takes the lock exclusive (`finish_reaped`, tried for up
+to 2 s) and writes the real end where the record still says running, has no exit code
+(killed, crashed, panicked) or lacks a cancel the server sent. `list_jobs` merges every record (skipping unreadable ones)
+with the server's own jobs, whose in-memory state wins; newest first by `started`, at most 200,
+filters `lab`, `state`, `source`, `include_children` (default false: no record with a
+`parent`). `job_status` of a job another process runs rereads its record and probes its lock
+every 500 ms. `cancel_job` of such a job requires its lock to be held (the pid is still that
+process; an unknown lock is refused): `sys::terminate(pid)` (`kill_hard` with `force`); on
+Windows only with `force`, as it is TerminateProcess there. Once it signalled, it polls the
+lock for up to 10 s (or the call's `wait`, when longer), then `jobrec::finish_signalled` writes
+`cancelled` with the signal's exit code (143 SIGTERM, 137 SIGKILL, 1 on Windows) if the record
+still says running, or upgrades the end another server's reaper wrote with that code. A job
+that has ended or is lost is not signalled and its record is left alone. A server's own job
+whose record says cancelled once it ended is shown cancelled (another server cancelled it).
+
+Retention: `wtl mcp` at startup and `begin` at most once an hour (the mtime of
+`<runs>/jobs/.pruned`) delete the records ended (lost: started) more than 14 days ago, then
+the oldest beyond 1000, never one whose lock is held. The `<runs>/mcp/<stamp>-<pid>/` folders of
+older versions are deleted 14 days after that server started once its pid is gone.
 
 ## The control disc's lab.json
 
@@ -884,8 +968,9 @@ Values with characters outside `A-Za-z0-9._~:\/+,@()-` are URL-escaped. Lines wi
 | `LAB_DNS_CLEAN removed=` | DC | the renamed members' old DNS records are deleted |
 | `LAB_IDLE` | member | build: ready to be powered off |
 | `LAB_MOUNT letter= host=` | lab.ps1 | a mount disc has its drive letter |
-| `OUTPUT stream=stepNout\|stepNerr seq=N \| base64` | lab.ps1 | step output, 768-byte chunks (max 256 KiB per stream) |
-| `OUTPUT_END stream= bytes= sent= truncated=0\|1` | lab.ps1 | end of a stream |
+| `LAB_STEP_START machine= as= n= script= timeout=` | lab.ps1 | a step is about to start (before its program is looked up, so a step that fails to launch has one too); `as` and `script` as its `LAB_STEP` will say, `timeout` its wait in seconds. Older guests do not send it |
+| `OUTPUT stream=stepNout\|stepNerr seq=N \| base64` | lab.ps1 | step output in chunks of at most 768 raw bytes, sent while the step runs (an older guest: all after it); `seq` from 0 up per stream, never sent again (max 256 KiB per stream) |
+| `OUTPUT_END stream= bytes= sent= truncated=0\|1` | lab.ps1 | end of a stream, after the step ended (`bytes`: the file's size, `sent`: what was sent) |
 | `LAB_STEP machine= as= n= script= exit=N\|running\|timeout\|launchfail secs=` | lab.ps1 | a step finished |
 | `LAB_RUN_DONE machine= steps=` | lab.ps1 | all of this machine's steps finished (`steps=0`: none, or this run id ran already) |
 | `LAB_FAIL \| message (line N)` | lab.ps1 | the lab script failed; ends the test with exit 2 |

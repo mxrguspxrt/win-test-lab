@@ -228,6 +228,7 @@ struct ExecRecord {
 impl ExecRecord {
     fn new(dir: PathBuf, id: &str, machine: &str, who: &str, program: &str, args: &str) -> ExecRecord {
         let _ = std::fs::create_dir_all(&dir);
+        crate::jobrec::set_run_dir(&dir);
         let open = |n: &str| std::fs::File::create(dir.join(n)).ok();
         ExecRecord {
             out: open("stdout.txt"),
@@ -429,6 +430,7 @@ impl MultiLab {
                 }
             }
             if sys::interrupted() {
+                crate::jobrec::mark_cancelled();
                 return Err(Exit(EXIT_CANCELLED).into());
             }
             if self.vm_pid(vm).is_none() {
@@ -610,6 +612,10 @@ impl MultiLab {
                         let exit = e.get("exit").unwrap_or("").to_string();
                         let secs = e.get("secs").unwrap_or("?");
                         let code = exit_status(&exit);
+                        if exit == "cancelled" {
+                            // lab.ps1 stopped it on our Ctrl-C (a program's own 130 is no cancel)
+                            crate::jobrec::mark_cancelled();
+                        }
                         let what = match exit.as_str() {
                             "timeout" => format!("still running after {} s: stopped", x.timeout),
                             "launchfail" => format!("could not start it: {}", e.text),
@@ -653,6 +659,7 @@ impl MultiLab {
             if let Some(t) = cancel_at {
                 if sys::interrupted() || t.elapsed() > Duration::from_secs(30 * slow) {
                     warn(&format!("{}: left the command running in the guest", name));
+                    crate::jobrec::mark_cancelled();
                     rec.finish("cancelled", EXIT_CANCELLED, None);
                     return Ok(EXIT_CANCELLED);
                 }

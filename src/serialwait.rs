@@ -89,6 +89,13 @@ impl Wait<'_> {
     /// the matched line, or after the last complete line read (so a line the guest was
     /// still writing when the wait gave up is read again by the next wait).
     pub fn run(&self, log: &Path, offset: &mut u64) -> Outcome {
+        self.run_with(log, offset, &mut |_, _| false)
+    }
+
+    /// [`Wait::run`], calling ON_EVENT(event, line) for every event it reads, once each (the
+    /// one that ends the wait too). ON_EVENT returns true when it showed the event itself:
+    /// `progress` then does not echo it.
+    pub fn run_with(&self, log: &Path, offset: &mut u64, on_event: &mut dyn FnMut(&str, &str) -> bool) -> Outcome {
         let deadline = self.timeout.map(|t| Instant::now() + Duration::from_secs_f64(t.max(0.0)));
         let mut ev_out = self.events_file.as_ref().and_then(|p| File::options().append(true).create(true).open(p).ok());
         let mut f: Option<File> = None;
@@ -102,6 +109,7 @@ impl Wait<'_> {
         };
         loop {
             if crate::sys::interrupted() {
+                crate::jobrec::mark_cancelled();
                 return finish(offset, pos - pending.len() as u64, Outcome::Interrupted);
             }
             if f.is_none() {
@@ -129,7 +137,8 @@ impl Wait<'_> {
                         cur += nl as u64 + 1;
                         let (ev, text) = parse_line(line);
                         let Some(ev) = ev else { continue };
-                        if self.progress && ev != "OUTPUT" {
+                        let shown = on_event(&ev, &text);
+                        if self.progress && ev != "OUTPUT" && !shown {
                             // base64 chunks of program output: too noisy
                             eprintln!("  [guest] {}", text);
                         }
@@ -156,9 +165,11 @@ impl Wait<'_> {
                         if !pending.is_empty() {
                             if let (Some(ev), text) = parse_line(&pending) {
                                 if self.until.contains(&ev.as_str()) {
+                                    on_event(&ev, &text);
                                     return finish(offset, pos, Outcome::Until(text));
                                 }
                                 if self.fail.contains(&ev.as_str()) {
+                                    on_event(&ev, &text);
                                     return finish(offset, pos, Outcome::Fail(text));
                                 }
                             }
@@ -171,6 +182,28 @@ impl Wait<'_> {
                 return finish(offset, pos - pending.len() as u64, Outcome::Timeout);
             }
             std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+/// Read LOG from `*offset` to its end now: no waiting, also after a Ctrl-C. ON_EVENT(event,
+/// line) is called for each event; when it returns true the reading stops after that line.
+/// `*offset` is left after the last line read (a line not ended yet is read again next time).
+pub fn read_now(log: &Path, offset: &mut u64, on_event: &mut dyn FnMut(&str, &str) -> bool) {
+    let Ok(mut f) = File::open(log) else { return };
+    let mut data = Vec::new();
+    if f.seek(SeekFrom::Start(*offset)).is_err() || f.read_to_end(&mut data).is_err() {
+        return;
+    }
+    let mut cur = 0;
+    while let Some(nl) = data[cur..].iter().position(|b| *b == b'\n') {
+        let line = &data[cur..cur + nl];
+        cur += nl + 1;
+        *offset += nl as u64 + 1;
+        if let (Some(ev), text) = parse_line(line) {
+            if on_event(&ev, &text) {
+                return;
+            }
         }
     }
 }
@@ -287,6 +320,58 @@ mod tests {
         f.write_all(b"EP as=admin exit=0\r\nWTL LAB_FAIL | boom\n").unwrap();
         assert_eq!(w2.run(&p, &mut off), Outcome::Until("WTL LAB_STEP as=admin exit=0".into()));
         assert_eq!(w.run(&p, &mut off), Outcome::Fail("WTL LAB_FAIL | boom".into()));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn run_with_sees_every_event_once() {
+        let p = tmpfile("with");
+        std::fs::write(
+            &p,
+            "junk\nWTL LAB_STEP_START n=1\nWTL OUTPUT stream=step1out seq=0 | aGk=\nWTL LAB_STEP n=1\nWTL LOG | after\nWTL LAB_ST",
+        )
+        .unwrap();
+        let mut seen: Vec<String> = Vec::new();
+        let mut off = 0;
+        let w = Wait { until: &["LAB_STEP"], fail: &[], timeout: Some(0.3), pid: None, progress: false, events_file: None };
+        let mut note = |ev: &str, line: &str| {
+            seen.push(format!("{} {}", ev, line));
+            false
+        };
+        assert_eq!(w.run_with(&p, &mut off, &mut note), Outcome::Until("WTL LAB_STEP n=1".into()));
+        // the next wait goes on after the matched line; the half line is not seen yet
+        assert_eq!(w.run_with(&p, &mut off, &mut note), Outcome::Timeout);
+        assert_eq!(
+            seen,
+            [
+                "LAB_STEP_START WTL LAB_STEP_START n=1",
+                "OUTPUT WTL OUTPUT stream=step1out seq=0 | aGk=",
+                "LAB_STEP WTL LAB_STEP n=1",
+                "LOG WTL LOG | after"
+            ]
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn read_now_reads_to_the_end_or_a_stop() {
+        let p = tmpfile("now");
+        std::fs::write(&p, "junk\nWTL A n=1\nWTL B\nWTL C\nWTL D hal").unwrap();
+        let mut seen: Vec<String> = Vec::new();
+        let mut off = 0;
+        read_now(&p, &mut off, &mut |ev, _| {
+            seen.push(ev.to_string());
+            ev == "B"
+        });
+        assert_eq!((seen.as_slice(), off), (&["A".to_string(), "B".to_string()][..], 21));
+        read_now(&p, &mut off, &mut |ev, _| {
+            seen.push(ev.to_string());
+            false
+        });
+        // the half line is left for later
+        assert_eq!((seen.len(), off), (3, 27));
+        read_now(&p.with_extension("missing"), &mut off, &mut |_, _| true);
+        assert_eq!(off, 27);
         let _ = std::fs::remove_file(&p);
     }
 

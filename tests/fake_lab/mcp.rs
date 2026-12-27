@@ -79,6 +79,11 @@
         let sc = &r["structuredContent"];
         c.ok(sc["exit_code"] == json!(0) && sc["output"].as_str().is_some_and(|o| o.contains("installing")), format!("exec: {}", r));
         c.ok(std::path::Path::new(sc["output_file"].as_str().unwrap_or("")).is_file(), format!("output file {}", sc["output_file"]));
+        // the job's id is its record folder: <runs>/jobs/<YYYYmmdd-HHMMSS>-<pid>[-N]/
+        let jid = sc["job"].as_str().unwrap_or("").to_string();
+        c.ok(wtl::jobrec::is_id(&jid) && jid.len() >= 17, format!("job id {:?}", jid));
+        c.ok(sc["output_file"] == json!(cx.root.join("runs/jobs").join(&jid).join("stdout.txt").display().to_string()), format!("output file {}", sc["output_file"]));
+        c.ok(sc["source"] == json!("mcp") && sc["tool"] == json!("exec") && sc["lab"] == json!("solo") && sc["run_dir"].is_string(), format!("exec's summary {}", sc));
         let r = mcp_call(port, "exec", json!({"lab": "solo", "run": "X:/fail.bat", "wait": 120}));
         c.ok(r["structuredContent"]["exit_code"] == json!(3) && r["isError"] == json!(true), format!("exec exit 3: {}", r));
 
