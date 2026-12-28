@@ -104,7 +104,9 @@
 
         // bad calls: a result with isError (the model can fix it), an unknown tool is a protocol error
         let r = mcp_call(port, "exec", json!({"lab": "solo"}));
-        c.ok(r["isError"] == json!(true) && r["content"][0]["text"].as_str().is_some_and(|t| t.contains("exec needs run")), format!("exec without run: {}", r));
+        c.ok(r["isError"] == json!(true) && r["structuredContent"]["log"].as_str().is_some_and(|t| t.contains("wtl exec needs --run")), format!("exec without run: {}", r));
+        let r = mcp_call(port, "exec", json!({"lab": "solo", "powershell": "'one'\n'two'"}));
+        c.ok(r["isError"] == json!(false) && r["structuredContent"]["output"].as_str().is_some_and(|t| t.contains("'one'\n'two'")), format!("exec of a script: {}", r));
         let (_, b) = mcp_post(port, &json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "nope"}}), &[("MCP-Protocol-Version", "2025-11-25")]);
         c.ok(b["error"]["code"] == json!(-32602), format!("unknown tool: {}", b));
         // a value that looks like an option stays a value

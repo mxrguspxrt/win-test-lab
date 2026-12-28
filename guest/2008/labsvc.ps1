@@ -234,6 +234,15 @@ function Restore-SvcEnv($Old) {
     foreach ($k in $Old.Keys) { [Environment]::SetEnvironmentVariable($k, $Old[$k], 'Process') }
 }
 
+# A program's input: empty, and its own, since a program left running holds the file. Those of
+# programs that ended are cleared away here.
+function New-SvcInput {
+    Get-ChildItem -LiteralPath $SvcDir -Filter '*.in' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    $file = Join-Path $SvcDir ([Guid]::NewGuid().ToString('N') + '.in')
+    [System.IO.File]::WriteAllText($file, '')
+    return $file
+}
+
 function Invoke-SvcRun($Req) {
     $path = [string]$Req.path
     $cwd = [string]$Req.cwd
@@ -246,9 +255,8 @@ function Invoke-SvcRun($Req) {
     $runDomain = [string]$Req.domain
     $keepRunning = $false; if ($Req.keep_running) { $keepRunning = [bool]$Req.keep_running }
     $stepEnv = Get-SvcReqEnv $Req
-    $inFile = Join-Path $SvcDir 'empty.in'
     foreach ($f in @($outFile, $errFile)) { if ($f -and (Test-Path $f)) { Remove-Item $f -Force } }
-    [System.IO.File]::WriteAllText($inFile, '')
+    $inFile = New-SvcInput
 
     $resolved = Resolve-SvcLaunch $path $userArgs
     $file = $resolved[0]; $argLine = $resolved[1]
@@ -405,8 +413,7 @@ function Invoke-SvcRunAs([string]$File, [string]$ArgLine, [string]$Cwd, [string]
                          [string]$User, [string]$Pass, [string]$Domain, [int]$Timeout, [bool]$KeepRunning, $StepEnv = @{}) {
     if (-not ('WtlRunAs' -as [type])) { Add-Type -TypeDefinition $SvcRunAsSource }
     if (-not $Domain) { $Domain = '.' }
-    $inFile = Join-Path $SvcDir 'empty.in'
-    if (-not (Test-Path -LiteralPath $inFile)) { [System.IO.File]::WriteAllText($inFile, '') }
+    $inFile = New-SvcInput
     $cmdline = '"' + $File + '"'
     if ($File -notmatch '\\') { $cmdline = $File }
     if ($ArgLine) { $cmdline += ' ' + $ArgLine }

@@ -56,7 +56,7 @@ Claude Desktop (`claude_desktop_config.json`), or any client that starts stdio s
 | `save_lab` | `wtl save` | keep the unsaved changes for good |
 | `copy_thin` | `wtl copy-thin` | a cheap copy to experiment in |
 | `set_lab` | `wtl set` | note, expiry |
-| `exec` | `wtl exec` | one command on a machine; its stdout, exit code (stderr in the log) |
+| `exec` | `wtl exec` | one command on a machine, a program or PowerShell; its stdout, exit code (stderr in the log) |
 | `run_test` | `wtl test` | a run file's steps, pass or fail |
 | `build_image` | `wtl build-image` | install one base image |
 | `list_jobs` | | every job: this server's, other and earlier servers', the terminal's |

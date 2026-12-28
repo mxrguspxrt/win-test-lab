@@ -573,6 +573,8 @@ off), 2 error, 3 timeout. `wtl exec`: below.
 
     wtl exec --lab school --on CL1 --run X:/smoke.exe --args "--fast"
     wtl exec --lab school --on CL1 --as system --run ipconfig --args /all
+    wtl exec --lab school --on CL1 --powershell 'Get-Service WinRM | Select-Object Status'
+    wtl exec --lab school --on CL1 --powershell-file check.ps1
 
 Runs one command on a machine of a running lab and prints its output (not on Server 2003 R2
 and 2008 R2).
@@ -581,7 +583,18 @@ and 2008 R2).
 logged-on user, the default), `system` or a lab user. `--timeout` (default 10m) stops the
 command. The mounted folders are refreshed first, so the host's current files are used
 (`--no-refresh` skips that). With `--config`, the run file's variables are set in the
-command's environment.
+command's environment. `--results DIR` keeps `stdout.txt`, `stderr.txt` and `result.json` in DIR
+instead of the lab's `runs/exec/<id>/`.
+
+`--powershell TEXT` (any number of lines) or `--powershell-file FILE` (a file on this computer;
+it need not be on a mounted folder) runs PowerShell in place of `--run` and `--args`. It starts
+in the root of the first mounted drive. Its first error ends it, with the error on stderr and
+exit code 1 (`$ErrorActionPreference = 'Continue'` as its first line lets it go on); without one
+its exit code is that of the last program it ran.
+
+Commands run side by side, also on one machine, except in a lab started by wtl 0.11.0 or older.
+One whose mounted folder changed waits until no other command runs on the machine, since those
+may be reading the old files; `--no-refresh` runs it at once, with the old files.
 
 `--args` is one string and reaches the program unchanged: `wtl` adds no quotes and replaces no
 `${...}` (read a variable in the guest instead: `%WTL_MACHINE%`, `$env:WTL_MACHINE`). Quote it
@@ -593,14 +606,13 @@ once for the host's shell; in bash, single quotes keep everything inside as it i
 | `-Verbose` | `--args -Verbose` |
 | `-Name "My App" -Force` | `--args '-Name "My App" -Force'` |
 | `"C:\Program Files\app"`, one argument with a space | `--args '"C:\Program Files\app"'` |
-| a quote inside a quoted argument | a script on a mounted folder (below) |
+| a quote inside a quoted argument | `--powershell` or `--powershell-file` (above) |
 
 A `.bat`, `.cmd` or built-in gets `--args` through `cmd.exe`, which interprets `%`, `&`, `|`,
 `<`, `>`, `^` and quotes in it: `--args '%TEMP%'` is the guest's temp folder, and
 `--run echo --args 'a & del x'` also runs `del x`. An `.exe`, `.ps1` or `.msi` gets the string
 as its command line, which the program splits by the usual Windows rules (spaces separate,
-`"..."` groups). For anything with nested quotes, put the command in a script on a mounted
-folder and run that.
+`"..."` groups). For anything with nested quotes, use `--powershell` or `--powershell-file`.
 
 Exit: the command's exit code; 124 when it ran past `--timeout` and was stopped, 125 when
 `wtl exec` itself failed (the lab is not running, a bad option, ...), 127 when the program

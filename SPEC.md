@@ -357,8 +357,9 @@ scanned, and other labs that depend on it are listed and the command refused.
   minutes (times 6 when emulated). A machine that does not power off stops the command:
   nothing else is touched, the DC keeps running, exit 1, and it names the machine and `--kill`.
   Then the DC the same way. Each machine that powered off gets `<vm>.clean`; the LAN hub stops
-  when all are off. `--kill` cuts the power (QMP `quit`, else a signal) and writes no `.clean`.
-  Both keep the unsaved changes.
+  when all are off. `--kill` cuts the power (QMP `quit`, else SIGTERM; a QEMU that has not ended
+  60 s later, or 5 s later when its monitor did not answer within 10 s, is killed) and writes no
+  `.clean`. Both keep the unsaved changes.
 - `reset`: hard stop, then delete the overlays, the current variables, `<vm>.boot.json` and the
   mount and exec discs: the lab is back at its saved state, off. (0.8.0 deleted only the
   overlays.) On a copy whose rename failed, or is still `pending` because its `wtl` was killed,
@@ -419,8 +420,9 @@ writes into the file (`wtl save (pid 123)`).
 A command that finds an interrupted save of a lab it does not hold exclusively (Recovery,
 below) takes that lab's saved state exclusive for the moment it finishes it.
 
-`wtl exec` also takes `<vm>.exec.lock` in the lab's folder (its pid; one exec per machine,
-since the exec drive holds one request); a lock whose pid is dead is taken over.
+`wtl exec` also locks two empty files in the lab's folder (the system's file locks, gone with
+the process): `<vm>.exec.lock`, exclusive, while it changes the machine's discs, and
+`<vm>.exec.busy`, shared, while its program runs ([wtl exec](#wtl-exec)).
 
 **Save, step by step:** stage every machine's merged disk and variables in
 `+wtl/tmp/save-<lab>-<rand>/`, flushed; write `+wtl/journal/<lab>.json` (`lab`, `tmp`, and per
@@ -643,15 +645,18 @@ In the lab's folder (a throwaway test's go to the lab it copied):
                          again from the serial log at the end), serial.log, screen.png
     runs/exec/<YYYYmmdd-HHMMSS>-<id>/      one wtl exec
       stdout.txt, stderr.txt   its output, written as it arrives
-      result.json        id, machine, as, program, args, started_at, status
-                         (ok|failed|timeout|cancelled|launchfail|error), exit (the guest's),
-                         exit_code (the real code), wtl_exit (what wtl exec returned), secs
+      result.json        id, machine, as, program (a script's name), args, started_at, status
+                         (running|ok|failed|timeout|cancelled|launchfail|error), exit (the
+                         guest's), exit_code (the real code), wtl_exit (what wtl exec
+                         returned), secs; while it runs, pid (of wtl exec) too
     last                 the newest test (a link, else a file naming it)
     <machine>-fail.png   the screen when a machine failed
 
 The newest 20 tests are kept, plus the newest one whose status is not `ok` (nor `running`)
-however old, and the newest 20 exec results, counted apart. Older ones are deleted after the
-current result is written, with a summary line. 0.8.0 kept its runs in `runs/<id>/`; they are left alone.
+however old, and the newest 20 exec results, counted apart (and those of commands that still
+run). Older ones are deleted after the current result is written, with a summary line. `wtl exec
+--results DIR` writes its files to DIR instead, where nothing is ever deleted. 0.8.0 kept its
+runs in `runs/<id>/`; they are left alone.
 
 Apart from the lab's results, every command that changes something (`build`, `rebuild`,
 `delete`, `start`, `stop`, `save`, `copy-thin`, `reset`, `set`, `test`, `exec`, `build-image`
@@ -680,7 +685,8 @@ writing it never changes what the command does or its exit code (one warning lin
 ## wtl exec
 
 `wtl exec --lab LAB [--on MACHINE] --run PROGRAM [--args "..."] [--as WHO] [--timeout 10m]
-[--no-refresh]` runs one command on a machine that is up (`--on` is not needed when the lab
+[--no-refresh] [--results DIR]`, with `--powershell TEXT` or `--powershell-file FILE` in place of
+`--run` and `--args`, runs one command on a machine that is up (`--on` is not needed when the lab
 has one machine; `--config FILE` instead of `--lab` also sets the run's vars). The host can
 reach a booted guest only through its discs, so `start` and `test` give every machine (not
 the 2003 / 2008 R2 ones, whose guest scripts take no requests) one more CD drive after its
@@ -692,32 +698,59 @@ drive, its letter, host folder, disc and a fingerprint of the folder (each file'
 and modification time).
 
 lab.ps1, once its steps are done (or at once on `start`), does not return to the agent: it
-sends `LAB_EXEC_READY` and polls the CD drives every second for a `WTLEXEC.JSON` with a new id
-(the one in the drive when it starts, e.g. after a reboot, is not run again). `wtl exec`:
+sends `LAB_EXEC_READY many=1` and polls the CD drives every half second for a `WTLEXEC.JSON`
+with a new id (the one in the drive when it starts, e.g. after a reboot, is not run again), also
+while commands run. `wtl exec`:
 
-1. checks the VM runs and has an exec drive; takes `<machine>.exec.lock` (one exec per machine);
-   waits for `LAB_EXEC_READY` after the machine's last `AGENT_START`;
+1. checks the VM runs and has an exec drive; waits for `LAB_EXEC_READY` after the machine's last
+   `AGENT_START`; then waits for its turn, the exclusive lock on `<machine>.exec.lock` (the exec
+   drive holds one request);
 2. unless `--no-refresh`, for each mounted drive whose folder's fingerprint changed: writes a
    new disc (`mount-<machine>-<L>.<id>.iso`) and puts it in that drive with QMP
    `blockdev-change-medium` (the drive found with `query-block` by the disc it holds; `force`
    if the guest locked the tray); the old disc file is deleted, a disc in use is never
-   overwritten;
+   overwritten. A program that runs may read from the drive, so this waits (saying so) for the
+   exclusive lock on `<machine>.exec.busy`, which every `wtl exec` holds shared while its
+   program runs; the turn is given back meanwhile, so commands with nothing to refresh go on;
 3. writes the request on a new exec disc (`<machine>.exec-<id>.iso`) and puts it in the exec
    drive: `{"id", "path", "args", "as_": "logon|system|user", "user", "password", "timeout",
    "letters": [every mounted drive], "env": {the run's vars, WTL_ENVIRONMENT, ..., WTL_HOST_*}}`
-   (ASCII; `path` with `\` for a drive path; `args` the `--args` string, unchanged);
+   (ASCII; `path` with `\` for a drive path; `args` the `--args` string, unchanged), for a
+   script with `"script"`, its text, and `"at"`, the root of the first mounted drive; at most
+   2,000,000 bytes, since Windows PowerShell reads no longer JSON;
 4. follows the serial log: `LAB_EXEC_START` within 120 s (else an empty request goes back in,
-   so the command is not run later), then `OUTPUT stream=x<id>out|x<id>err` chunks written to
-   its stdout / stderr as they come, and to `runs/exec/<id>/`, then `LAB_EXEC_DONE`.
+   so the command is not run later), when it gives its turn to the next; then `OUTPUT
+   stream=x<id>out|x<id>err` chunks written to its stdout / stderr as they come, and to
+   `runs/exec/<id>/` (or `--results DIR`), then `LAB_EXEC_DONE`.
+
+No two discs have the same volume descriptors: `mkiso.rs` puts 16 random characters in the
+application-use bytes 884-899 of both. Windows tells one disc from the next by them, and reads
+one whose descriptors it knows from its cache: of two discs written in the same second with files
+of the same size it would never see the second.
+
+A wait for the turn or for the drives ends after an hour, with exit 125. A guest started by wtl
+0.11.0 or older sends `LAB_EXEC_READY` without `many=1`: it takes no script and one program at a
+time, so `wtl exec` keeps its turn until the program ended.
 
 The guest asks the SYSTEM worker to assign each drive letter again (`mount`; a CD-ROM keeps its
 letter when its disc changes, so this is a check), then runs the command as a step runs: `logon`
 in its own session, `system` and `user` through the worker, whose request it writes itself so it
-can send the output files' new bytes every 250 ms while it waits (up to 8 MiB per stream). At
-`timeout` a `logon` command is stopped; the worker stops the others. Ctrl-C in `wtl exec` puts
-`{"id": "<id>c", "cancel": "<id>"}` in the exec drive: a `logon` command is stopped
-(`exit=cancelled`); a `system` / `user` one belongs to SYSTEM and runs on until its timeout.
+can send the output files' new bytes every 250 ms while it waits (up to 8 MiB per stream). A
+script is written to `C:\WTL\run\exec-<id>.ps1`, deleted at its end, and run by
+`exec-runner.ps1` there: in `at`, output in UTF-8, `$ErrorActionPreference` `Stop`; an error
+that ends it goes to stderr and is exit 1, else its exit code is that of its last program (0
+without one). At `timeout` the command is stopped with everything it started. Ctrl-C in `wtl
+exec` puts `{"id": "<id>c", "cancel": "<id>"}` in the exec drive: the guest says
+`LAB_EXEC_CANCEL`, stops the command and ends it with `exit=cancelled`.
 Exit codes: [Exit codes](#exit-codes).
+
+**The worker's age.** `labsvc.ps1` is baked into a lab when it is built, `lab.ps1` comes with
+every boot's control disc. The worker of wtl 0.11.0 and older runs one program at a time, stops
+none when asked, and starts none after one it left running. So before it first needs the worker,
+lab.ps1 compares `C:\WTL\svc\worker.ps1`, which a worker writes of itself as it starts, with the
+`labsvc.ps1` on the control disc; where they differ it has the baked worker start that one
+(`-Queue C:\WTL\svc2 -Detach`) and talks to it for the rest of the boot. If that fails, the baked
+worker stays, one phase line says why, and a `system` / `user` command cannot be stopped early.
 
 ## wtl mcp
 
@@ -880,14 +913,18 @@ which does what that user cannot: assign mount discs their drive letters, run `s
 steps and steps as another user. They talk through files: `C:\WTL\svc\<id>.req.json`
 (`{"action":"run","path":..,"args":..,"cwd":..,"timeout":..,"out":..,"err":..,"env":{..}}`) ->
 `C:\WTL\svc\<id>.res.json` (`{"ok":true,"exit":N,"secs":S}`, `{"ok":true,"timed_out":true}`,
-`{"ok":true,"running":true}` or `{"ok":false,"error":"..."}`). Each is written as
-`<name>.tmp` and renamed, because the other side takes a file the moment it has its name. Windows
-also refuses to open a file while its rename ends, so a request stays hidden until then (the
-worker lists no hidden file), and `lab.ps1` reads an answer it cannot open or parse again for up
-to 5 s; the worker of a lab built by wtl 0.9.0 or older writes its answer in place. Step output
-is captured to `C:\WTL\run\stepN.out/err` and sent over serial by the agent's session. A drive
-letter is asked with `{"action":"mount","letter":"X","reserved":"XYF"}` (`reserved`: every letter of the
-run's mounts) -> `{"ok":true,"letter":"X:"}`: the disc labelled `WTL<LETTER>` gets that letter
+`{"ok":true,"running":true}` or `{"ok":false,"error":"..."}`). Programs run side by side:
+each `run` is answered when its program ended or had its time, any other request at once.
+`{"action":"stop","id":"<id>"}` stops the program of a `run`, which is then answered with
+`{"ok":true,"stopped":true}`; `{"action":"hello"}` asks whether the worker is up. (An older
+worker: [The worker's age](#wtl-exec).) Each is written as `<name>.tmp` and renamed, because the
+other side takes a file the moment it has its name. Windows also refuses to open a file while its
+rename ends, so a request stays hidden until then (the worker lists no hidden file), and
+`lab.ps1` reads an answer it cannot open or parse again for up to 5 s; the worker of a lab built
+by wtl 0.9.0 or older writes its answer in place. Step output is captured to
+`C:\WTL\run\stepN.out/err` and sent over serial by the agent's session. A drive letter is asked
+with `{"action":"mount","letter":"X","reserved":"XYF"}` (`reserved`: every letter of the run's
+mounts) -> `{"ok":true,"letter":"X:"}`: the disc labelled `WTL<LETTER>` gets that letter
 (`Set-MountLetter`). When another volume has it, a worker of this version moves a wtl disc (a
 label starting with `WTL`: an earlier mount `WTL<L>`, the exec drive `WTLEXEC`, the control
 disc `WTL_LAB`) to a free letter that is none of the run's, so it stays reachable; any other

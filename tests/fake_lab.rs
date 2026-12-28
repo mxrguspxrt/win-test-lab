@@ -14,7 +14,8 @@
 //!
 //! Scripts on a mounted folder steer the fake guest: a file containing FAKE_EXIT=N exits N,
 //! FAKE_LAB_FAIL makes the guest report LAB_FAIL, FAKE_HANG stops the guest after the step's
-//! output (a step) or runs until the request's timeout or a cancel (a `wtl exec`), FAKE_CRASH
+//! output (a step) or runs until the request's timeout or a cancel (a `wtl exec`; others run
+//! beside it, except with FAKE_OLD_EXEC=1 in the environment: an old guest), FAKE_CRASH
 //! kills the VM, FAKE_SHOW_DISK adds the content keys of the disk the guest runs on to its
 //! output, FAKE_SLOW_OUTPUT sends a step's output a line at a time, FAKE_SLEEP_MS=N (default
 //! 1000) apart, before its LAB_STEP, and FAKE_STDERR gives a step a stderr stream. Each step
@@ -279,6 +280,11 @@ fn control_disc(m: &Machine) -> Option<PathBuf> {
 
 fn fake_qemu(args: &[String]) -> i32 {
     log_argv("qemu", args);
+    // QEMU ends on a SIGTERM in its main loop: one that hangs (FAKE_HANG) does not
+    #[cfg(unix)]
+    if std::env::var_os("FAKE_HANG").is_some() {
+        unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
+    }
     let mut m = Machine::default();
     let mut i = 0;
     while i < args.len() {
@@ -507,6 +513,10 @@ fn qmp_conn(c: Box<dyn ReadWrite>, shared: Arc<Mutex<Shared>>, no_shutdown: bool
         };
         let cmd = s(&msg, "execute").to_string();
         let args = msg.get("arguments").cloned().unwrap_or(json!({}));
+        // FAKE_HANG=FILE: once FILE is there, a QEMU that hangs: it takes connections and says nothing
+        while std::env::var_os("FAKE_HANG").is_some_and(|f| Path::new(&f).exists()) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
         // an unsolicited event first, which a client must skip
         send(&mut w, r#"{"timestamp": {"seconds": 1, "microseconds": 2}, "event": "RTC_CHANGE", "data": {"offset": 0}}"#);
         match cmd.as_str() {
@@ -870,8 +880,14 @@ impl Guest {
 
     /// After its steps, like guest/lab.ps1's Watch-LabExec: take `wtl exec` requests from the
     /// disc in the WTLEXEC drive. A program on a mounted drive "runs" by printing what it is and
-    /// its content (from the disc in that drive now) and exits with FAKE_EXIT=N, else 0.
+    /// its content (from the disc in that drive now) and exits with FAKE_EXIT=N, else 0; a script
+    /// (sent with the request) likewise. FAKE_HANG: it runs on until the request's timeout, or
+    /// until a cancel request for it comes; others run beside it, except with FAKE_OLD_EXEC=1 in
+    /// the environment (a guest of wtl 0.11.0 or older).
     fn exec_loop(&mut self) {
+        let many = std::env::var_os("FAKE_OLD_EXEC").is_none();
+        // the ones that hang: their id, since when, for how long
+        let mut on: Vec<(String, Instant, Duration)> = Vec::new();
         let discs = || -> BTreeMap<String, IsoReader> {
             let cds = CDS.get().map(|c| c.lock().unwrap().clone()).unwrap_or_default();
             cds.values().filter_map(|p| IsoReader::open(p, true).ok()).map(|r| (r.volid.clone(), r)).collect()
@@ -884,19 +900,43 @@ impl Guest {
             return;
         }
         let machine = s(&cfg, "machine").to_string();
-        self.emit(&format!("WTL LAB_EXEC_READY machine={}", machine));
+        self.emit(&format!("WTL LAB_EXEC_READY machine={}{}", machine, if many { " many=1" } else { "" }));
         let mut last = String::new();
         loop {
             std::thread::sleep(Duration::from_millis(100));
+            while let Some(i) = on.iter().position(|(_, t0, limit)| t0.elapsed() >= *limit) {
+                let (id, t0, _) = on.remove(i);
+                self.emit(&format!("WTL LAB_EXEC_DONE id={} machine={} exit=timeout secs={:.1}", id, machine, t0.elapsed().as_secs_f64()));
+            }
             let d = discs();
             let Some(req) = d.get("WTLEXEC").and_then(|x| x.read("WTLEXEC.JSON")).and_then(|b| serde_json::from_slice::<Value>(b).ok())
             else {
                 continue;
             };
             let id = s(&req, "id").to_string();
-            if id.is_empty() || id == last || !s(&req, "cancel").is_empty() {
+            if id.is_empty() || id == last {
                 last = id;
                 continue;
+            }
+            let cancel = s(&req, "cancel");
+            if !cancel.is_empty() {
+                if many {
+                    self.emit(&format!("WTL LAB_EXEC_CANCEL id={} machine={}", id, machine));
+                }
+                if let Some(i) = on.iter().position(|(x, _, _)| x == cancel) {
+                    let (x, t0, _) = on.remove(i);
+                    self.emit(&format!(
+                        "WTL LAB_EXEC_DONE id={} machine={} exit=cancelled secs={:.1}",
+                        x,
+                        machine,
+                        t0.elapsed().as_secs_f64()
+                    ));
+                }
+                last = id;
+                continue;
+            }
+            if !many && !on.is_empty() {
+                continue; // it looks for a new request once its program ended
             }
             last = id.clone();
             let (who, path, args) = (s(&req, "as_").to_string(), s(&req, "path").to_string(), s(&req, "args").to_string());
@@ -907,7 +947,10 @@ impl Guest {
                 continue;
             }
             let builtins = guest_builtins(d.get("WTL_LAB").and_then(|x| x.read("LAB/lab.ps1")));
-            let content = if path.len() > 3 && path.as_bytes()[1] == b':' {
+            let script = s(&req, "script");
+            let content = if !script.is_empty() {
+                Some(format!("in {}\r\n{}", s(&req, "at"), script).into_bytes())
+            } else if path.len() > 3 && path.as_bytes()[1] == b':' {
                 d.get(&format!("WTL{}", &path[..1])).and_then(|x| x.read(&path[3..].replace('\\', "/")).map(<[u8]>::to_vec))
             } else {
                 match no_drive_program(&path, &builtins) {
@@ -951,26 +994,8 @@ impl Guest {
             self.emit(&format!("WTL OUTPUT_END stream=x{}out bytes={} sent={} truncated=0", id, out.len(), out.len()));
             self.emit(&format!("WTL OUTPUT stream=x{}err seq=0 | {}", id, b64encode(b"to stderr\r\n")));
             self.emit(&format!("WTL OUTPUT_END stream=x{}err bytes=11 sent=11 truncated=0", id));
-            // FAKE_HANG: it runs on until the request's timeout (then lab.ps1 stops it and reports
-            // exit=timeout), or until a cancel request for it comes (exit=cancelled)
             if text.contains("FAKE_HANG") {
-                let t0 = Instant::now();
-                let limit = Duration::from_secs(req.get("timeout").and_then(Value::as_u64).unwrap_or(600));
-                let end = loop {
-                    std::thread::sleep(Duration::from_millis(100));
-                    if t0.elapsed() >= limit {
-                        break "timeout";
-                    }
-                    let cancel = discs()
-                        .get("WTLEXEC")
-                        .and_then(|x| x.read("WTLEXEC.JSON"))
-                        .and_then(|b| serde_json::from_slice::<Value>(b).ok())
-                        .is_some_and(|r| s(&r, "cancel") == id);
-                    if cancel {
-                        break "cancelled";
-                    }
-                };
-                self.emit(&format!("WTL LAB_EXEC_DONE id={} machine={} exit={} secs={:.1}", id, machine, end, t0.elapsed().as_secs_f64()));
+                on.push((id, Instant::now(), Duration::from_secs(req.get("timeout").and_then(Value::as_u64).unwrap_or(600))));
                 continue;
             }
             self.emit(&format!("WTL LAB_EXEC_DONE id={} machine={} exit={} secs=0.3", id, machine, code));

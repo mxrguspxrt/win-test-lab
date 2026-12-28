@@ -177,12 +177,18 @@ pub struct StartArgs {
 #[derive(clap::Args, Debug)]
 #[command(after_help = "--run starts a path in the guest by its type (.exe, .ps1, .bat/.cmd, .msi), a cmd built-in (dir, \
 copy, ...), or a program on the guest's PATH (ipconfig). --args is given to it as one command line, unchanged.
+--powershell (or --powershell-file) runs PowerShell instead, in the root of the first mounted drive, up to its \
+first error (exit 1); without one it exits with the code of its last program.
+
+Commands run side by side. One whose mounted folder changed waits until no other runs on the machine.
 
 Exit: the command's exit code; 124 it ran past --timeout and was stopped, 125 wtl exec itself failed (the lab \
 is not running, a bad option, ...), 127 the command could not be started, 130 stopped with Ctrl-C.
 
   wtl exec --lab office --on PC1 --run X:/smoke.exe --args \"--fast\"
-  wtl exec --lab office --on PC1 --as system --run ipconfig --args /all")]
+  wtl exec --lab office --on PC1 --as system --run ipconfig --args /all
+  wtl exec --lab office --on PC1 --powershell 'Get-Service WinRM | Select-Object Status'
+  wtl exec --lab office --on PC1 --powershell-file check.ps1")]
 pub struct ExecArgs {
     /// the lab (running)
     #[arg(long, value_name = "LAB", conflicts_with = "config")]
@@ -200,6 +206,12 @@ pub struct ExecArgs {
     /// its arguments, one string, as in a run file's step
     #[arg(long, value_name = "ARGS", allow_hyphen_values = true)]
     pub args: Option<String>,
+    /// PowerShell to run instead of a program, any number of lines
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+    pub powershell: Option<String>,
+    /// the same, from a file on this computer (it need not be on a mounted folder)
+    #[arg(long, value_name = "FILE")]
+    pub powershell_file: Option<PathBuf>,
     /// who runs it: logon (the machine's logged-on user; the default), system, or a lab user
     #[arg(long = "as", value_name = "WHO")]
     pub as_: Option<String>,
@@ -209,6 +221,10 @@ pub struct ExecArgs {
     /// do not refresh the mounted folders first
     #[arg(long)]
     pub no_refresh: bool,
+    /// keep stdout.txt, stderr.txt and result.json in this folder (default: the lab's
+    /// runs/exec/<id>, of which the oldest are deleted)
+    #[arg(long, value_name = "DIR")]
+    pub results: Option<PathBuf>,
     #[arg(hide = true, value_name = "LAB[/MACHINE]")]
     pub target: Option<String>,
     #[arg(hide = true, value_name = "PROGRAM [ARGS]")]
@@ -1087,6 +1103,23 @@ fn legacy_up(t: &Target) -> Result<i32> {
     Ok(code)
 }
 
+/// The script `wtl exec` was given, and what the log calls it: a file's name, else its first line.
+fn exec_script(x: &ExecArgs) -> Result<Option<(String, String)>> {
+    let (name, text) = match (&x.powershell, &x.powershell_file) {
+        (None, None) => return Ok(None),
+        (Some(_), Some(_)) => return usage("wtl exec: either --powershell or --powershell-file, not both"),
+        (Some(text), None) => (labrun::script_name(text), text.clone()),
+        (None, Some(file)) => {
+            let text = std::fs::read_to_string(file).with_context(|| format!("--powershell-file {}", file.display()))?;
+            (file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), text)
+        }
+    };
+    if text.trim_start_matches('\u{feff}').trim().is_empty() {
+        return usage("wtl exec: the script is empty");
+    }
+    Ok(Some((name, text)))
+}
+
 /// `wtl exec`: the new form (`--lab --run --args`) or 0.8.0's (`LAB[/MACHINE] -- PROGRAM
 /// ARGS...`).
 fn exec(x: &ExecArgs) -> i32 {
@@ -1103,8 +1136,9 @@ fn exec(x: &ExecArgs) -> i32 {
                 Err(e) => return usage(format!("--timeout {}", e)),
             },
         };
+        let script = exec_script(x)?;
         let (f, config, on, program, args) = if legacy {
-            if x.lab.is_some() || x.config.is_some() || x.run.is_some() || x.args.is_some() {
+            if x.lab.is_some() || x.config.is_some() || x.run.is_some() || x.args.is_some() || script.is_some() {
                 return usage("wtl exec: either --lab/--config with --run and --args, or the 0.8.0 form LAB -- PROGRAM ARGS");
             }
             let target = x.target.clone().unwrap_or_default();
@@ -1138,11 +1172,24 @@ fn exec(x: &ExecArgs) -> i32 {
             if !x.command.is_empty() {
                 return usage(format!("unexpected {:?}: the program goes in --run, its arguments in --args", x.command.join(" ")));
             }
-            let Some(prog) = &x.run else { return usage("wtl exec needs --run PROGRAM") };
+            let prog = match (&x.run, &script) {
+                (Some(prog), None) => prog.clone(),
+                (None, Some((name, _))) => name.clone(),
+                (Some(_), Some(_)) => return usage("wtl exec: either --run or a script, not both"),
+                (None, None) => return usage("wtl exec needs --run PROGRAM, --powershell TEXT or --powershell-file FILE"),
+            };
+            if script.is_some() && x.args.is_some() {
+                return usage("wtl exec: --args goes with --run; a script takes none");
+            }
             let (f, config) = lab_or_config(&x.lab, &x.config, "exec")?;
-            (f, config, x.on.clone(), prog.clone(), x.args.clone().unwrap_or_default())
+            (f, config, x.on.clone(), prog, x.args.clone().unwrap_or_default())
         };
-        let req = ExecReq { as_: x.as_.clone(), program, args, timeout, refresh: !x.no_refresh };
+        let results = match &x.results {
+            Some(d) => Some(std::path::absolute(d).with_context(|| format!("--results {}", d.display()))?),
+            None => None,
+        };
+        let script = script.map(|(_, text)| text);
+        let req = ExecReq { as_: x.as_.clone(), program, args, script, timeout, refresh: !x.no_refresh, results };
         Ok(ops::exec(&f, config, on.as_deref(), &req))
     })();
     match r {

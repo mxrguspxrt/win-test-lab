@@ -8,6 +8,8 @@ use serde_json::{json, Map, Value};
 pub enum Ty {
     /// `--flag=VALUE`
     Str,
+    /// `--flag=VALUE`, any number of lines
+    Text,
     /// `--flag` when true
     Bool,
     /// `--flag=V` for each item
@@ -275,7 +277,9 @@ pub fn all() -> Vec<Tool> {
         Tool {
             name: "exec",
             title: "Run a command on a machine",
-            doc: "Run one command on a machine of a running lab (the mounted folders are refreshed first). output is the \
+            doc: "Run one command on a machine of a running lab: a program (run, args), or PowerShell (powershell). Commands \
+                  run side by side. The mounted folders are refreshed first; where one changed, that waits until no other \
+                  command runs on the machine. output is the \
                   program's stdout; its stderr is in log, among wtl's lines (whole in the lab's runs/exec/<id>/stderr.txt, \
                   which the log names); exit_code is its exit code (124: it ran past timeout; 125: wtl exec itself failed; \
                   127: it could not be started).",
@@ -284,13 +288,19 @@ pub fn all() -> Vec<Tool> {
                 p("lab", "--lab", Str, "the lab (running)"),
                 p("config", "--config", Str, "the lab a run file names (its variables are set for the command too)"),
                 p("machine", "--on", Str, "the machine (not needed when the lab has one)"),
-                req(
+                p(
                     "run",
                     "--run",
                     Str,
                     "the program: a path in the guest (X:/app/test.exe, .ps1, .bat, .msi), a cmd built-in (dir) or a program on the guest's PATH (ipconfig)",
                 ),
-                p("args", "--args", Str, "its arguments, one string, given to it unchanged"),
+                p("args", "--args", Str, "the program's arguments, one string, given to it unchanged"),
+                p(
+                    "powershell",
+                    "--powershell",
+                    Text,
+                    "PowerShell to run instead of a program, any number of lines; it stops at its first error (exit code 1)",
+                ),
                 p("as", "--as", Str, "who runs it: logon (the logged-on user; the default), system, or a lab user"),
                 p("timeout", "--timeout", Str, "how long it may run, then it is stopped (default 10m)"),
                 p("no_refresh", "--no-refresh", Bool, "do not refresh the mounted folders first"),
@@ -433,7 +443,7 @@ impl Tool {
         for p in &self.params {
             let doc = if p.name == "wait" { format!("{} (default here: {})", p.doc, self.wait) } else { p.doc.to_string() };
             let schema = match p.ty {
-                Ty::Str => json!({"type": "string", "description": doc}),
+                Ty::Str | Ty::Text => json!({"type": "string", "description": doc}),
                 Ty::Bool => json!({"type": "boolean", "description": doc}),
                 Ty::List => json!({"type": "array", "items": {"type": "string"}, "description": doc}),
                 Ty::Secs => json!({"type": "integer", "minimum": 0, "description": doc}),
@@ -485,6 +495,7 @@ impl Tool {
             let text = |s: &str| !s.chars().any(|c| c.is_control() && c != '\t');
             let ok = match p.ty {
                 Ty::Str => v.as_str().is_some_and(|s| text(s) && (!s.is_empty() || p.name == "note")),
+                Ty::Text => v.as_str().is_some_and(|s| !s.is_empty() && s.split(['\r', '\n']).all(text)),
                 Ty::Bool => v.is_boolean(),
                 Ty::List => v.as_array().is_some_and(|a| a.iter().all(|x| x.as_str().is_some_and(|s| !s.is_empty() && text(s)))),
                 Ty::Secs => v.as_u64().is_some(),
@@ -492,6 +503,7 @@ impl Tool {
             if !ok {
                 let want = match p.ty {
                     Ty::Str => "a non-empty string on one line (no control characters)",
+                    Ty::Text => "a non-empty string (no control characters but line breaks and tabs)",
                     Ty::Bool => "true or false",
                     Ty::List => "a list of non-empty one-line strings",
                     Ty::Secs => "a whole number of seconds, 0 or more",
@@ -509,7 +521,7 @@ impl Tool {
         for p in &self.params {
             let (Some(flag), Some(v)) = (p.flag, args.get(p.name)) else { continue };
             match p.ty {
-                Ty::Str => {
+                Ty::Str | Ty::Text => {
                     if let Some(s) = v.as_str() {
                         out.push(format!("{}={}", flag, s));
                     }

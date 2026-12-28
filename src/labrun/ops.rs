@@ -490,6 +490,13 @@ fn cmdline_has(pid: u32, arg: &dyn Fn(&str) -> bool) -> bool {
     if let Ok(c) = std::fs::read(format!("/proc/{}/cmdline", pid)) {
         return c.split(|&b| b == 0).any(|a| std::str::from_utf8(a).is_ok_and(arg));
     }
+    // ps separates the arguments with spaces only; a machine's name has none
+    #[cfg(target_os = "macos")]
+    if let Ok(o) = std::process::Command::new("/bin/ps").args(["-ww", "-o", "args=", "-p", &pid.to_string()]).output() {
+        if o.status.success() {
+            return String::from_utf8_lossy(&o.stdout).split_whitespace().any(arg);
+        }
+    }
     let _ = (pid, arg);
     true
 }
@@ -708,7 +715,7 @@ impl MultiLab {
     }
 
     /// End a machine's QEMU (QMP quit, else a signal) and wait for it.
-    fn end_qemu(&self, vm: &str, pid: u32) {
+    pub(super) fn end_qemu(&self, vm: &str, pid: u32) {
         if !self.qmp_quit(vm) && self.is_ours(vm, pid) {
             sys::terminate(pid);
         }
@@ -947,7 +954,7 @@ impl MultiLab {
     /// Hard stop, then back to the saved state: the overlays, current UEFI variables and
     /// discs go.
     fn reset_now(&mut self) -> Result<()> {
-        self.stop_vms(true)?;
+        self.stop_vms()?;
         self.migrate_vars()?;
         for vm in self.vm_names() {
             let _ = std::fs::remove_file(self.run_disk(&vm));
@@ -1245,7 +1252,7 @@ pub fn delete(f: &Found, delete_copies: bool, hard: bool) -> Result<i32> {
         if !hard {
             bail!("lab {} is running: wtl stop --lab {} first (with --kill if it does not shut down)", l.name, l.arg);
         }
-        l.stop_vms(true)?;
+        l.stop_vms()?;
     }
     delete_copies_of(&l, delete_copies, "delete")?;
     drop((_s, _v));
@@ -1378,7 +1385,7 @@ pub fn stop(f: &Found, kill: bool) -> Result<i32> {
         return Ok(0);
     }
     if kill {
-        l.stop_vms(true)?;
+        l.stop_vms()?;
         ok(&format!(
             "lab {}: power cut on {}. Its changes are kept, but it is not cleanly stopped (save and copy-thin need a clean stop: wtl start and wtl stop, or wtl reset)",
             l.name,
@@ -1845,7 +1852,7 @@ fn test_throwaway(f: &Found, cpath: PathBuf, run: Run, o: &RunOpts) -> Result<i3
                 let _ = write_file(&src.state.join(&f), d);
             }
         }
-        let _ = l.stop_vms(true);
+        let _ = l.stop_vms();
         Ok(code)
     })();
     for (_, pid) in qemus_in(&tmp, Some(&tag)) {
@@ -1861,7 +1868,8 @@ fn test_throwaway(f: &Found, cpath: PathBuf, run: Run, o: &RunOpts) -> Result<i3
 }
 
 /// Keep the newest KEEP results in `<state>/runs/<kind>/` (and with `keep_failed` the newest
-/// one whose status is not "ok" or "running"); delete the others.
+/// one whose status is not "ok" or "running"), and those a process that lives still writes;
+/// delete the others.
 fn prune_results(state: &Path, kind: &str, keep: usize, keep_failed: bool) {
     let dir = state.join("runs").join(kind);
     let Ok(rd) = std::fs::read_dir(&dir) else { return };
@@ -1879,16 +1887,18 @@ fn prune_results(state: &Path, kind: &str, keep: usize, keep_failed: bool) {
         return;
     }
     // a test still running (or one that died without its end) is not a failed one
-    let failed = |p: &Path| {
-        std::fs::read_to_string(p.join("result.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .is_some_and(|v| !matches!(v["status"].as_str(), Some("ok" | "running")))
+    let result = |p: &Path| {
+        let text = std::fs::read_to_string(p.join("result.json")).ok()?;
+        serde_json::from_str::<Value>(&text).ok()
+    };
+    let failed = |p: &Path| result(p).is_some_and(|v| !matches!(v["status"].as_str(), Some("ok" | "running")));
+    let running = |p: &Path| {
+        result(p).filter(|v| v["status"] == "running").and_then(|v| v["pid"].as_u64()).is_some_and(|pid| sys::pid_alive(pid as u32))
     };
     let newest_failed = if keep_failed { runs.iter().find(|p| failed(p)).cloned() } else { None };
     let mut gone = 0;
     for p in runs.iter().skip(keep) {
-        if Some(p) == newest_failed.as_ref() {
+        if Some(p) == newest_failed.as_ref() || running(p) {
             continue;
         }
         if std::fs::remove_dir_all(p).is_ok() {

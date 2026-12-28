@@ -157,12 +157,14 @@ fn parse_time(s: &str) -> Option<DateTime<FixedOffset>> {
     DateTime::parse_from_rfc3339(s).ok()
 }
 
-/// `wtl ARGS` as one line.
+/// `wtl ARGS` as one line: an argument of several (a script) has spaces for its line breaks, and
+/// is whole in the record's `argv`.
 pub fn command_line(args: &[String]) -> String {
     let mut s = String::from("wtl");
     for a in args {
+        let a: String = a.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
         s.push(' ');
-        s.push_str(&crate::qemu::shell_quote(a));
+        s.push_str(&crate::qemu::shell_quote(&a));
     }
     s
 }

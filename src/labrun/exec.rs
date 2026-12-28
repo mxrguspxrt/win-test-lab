@@ -11,19 +11,25 @@
 //! its output as `OUTPUT stream=x<id>out|x<id>err` while it runs, and `LAB_EXEC_DONE`. Ctrl-C
 //! puts a cancel request in the drive. See SPEC.md, "wtl exec".
 //!
+//! Commands run side by side. Two locks keep them apart: `<machine>.exec.lock`, held by the one
+//! that changes a disc until the guest has read it, and `<machine>.exec.busy`, shared by those
+//! whose program runs, which a changed mounted folder waits for.
+//!
 //! `<state>/<machine>.exec.json` ([`ExecState`]) says which disc is in the exec drive and in
 //! each mounted drive, and the host folder behind each.
 
 use super::{Exit, MultiLab, Vm};
-use crate::lab::{read_trim, write_file};
+use crate::lab::write_file;
 use crate::logx::{err, log, ok, warn};
 use crate::outputs::{self, Event};
 use crate::qemu::Arch;
+use crate::qmp::is_reply_error;
 use crate::{envs, mkiso, pyjson, sys, util};
 use anyhow::{anyhow, bail, Context, Result};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::fs::{File, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -33,14 +39,38 @@ use std::time::{Duration, Instant};
 pub struct ExecReq {
     /// "system", "logon" or a lab user (None: logon, the machine's logged-on user)
     pub as_: Option<String>,
+    /// the program; with a `script`, what it is called in the log
     pub program: String,
     /// its arguments: one command line, given to the program as it is (as a step's `args`)
     pub args: String,
+    /// PowerShell to run in place of a program: it goes in with the request
+    pub script: Option<String>,
     /// seconds the command may run before it is stopped
     pub timeout: i64,
     /// refresh the mounted drives from their host folders first
     pub refresh: bool,
+    /// the folder its output and result are kept in (None: `runs/exec/<id>/` of the lab)
+    pub results: Option<PathBuf>,
 }
+
+/// What a script is called where only one line has room: its first that does something.
+pub fn script_name(text: &str) -> String {
+    let lines: Vec<&str> = text.trim_start_matches('\u{feff}').lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let first = lines.iter().find(|l| !l.starts_with('#')).or(lines.first()).copied().unwrap_or("");
+    let short: String = first.chars().take(80).collect();
+    if lines.len() > 1 || short.len() < first.len() {
+        format!("{} ...", short)
+    } else {
+        short
+    }
+}
+
+/// The most a request may be: Windows PowerShell reads no JSON over 2 MB.
+const MAX_REQUEST: usize = 2_000_000;
+
+/// How long a command waits for the drives: for its turn to change a disc, and, where a mounted
+/// folder changed, for the programs that read from its drive to end.
+const WAIT_DRIVES: Duration = Duration::from_secs(3600);
 
 /// The exit code `wtl exec` gives when the command ran past its timeout (as GNU `timeout`).
 pub const EXIT_TIMEOUT: i32 = 124;
@@ -70,7 +100,7 @@ struct ExecMount {
     stamp: String,
 }
 
-/// `WTLEXEC.JSON` on an exec disc: one command (guest/lab.ps1, Invoke-LabExec).
+/// `WTLEXEC.JSON` on an exec disc: one command (guest/lab.ps1, Start-LabExec).
 #[derive(Serialize)]
 struct Request<'a> {
     id: &'a str,
@@ -84,6 +114,11 @@ struct Request<'a> {
     /// drive letters to assign again (their discs were just changed)
     letters: Vec<&'a str>,
     env: IndexMap<String, String>,
+    /// PowerShell to run in place of `path`, in the folder `at`
+    #[serde(skip_serializing_if = "str::is_empty")]
+    script: &'a str,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    at: String,
 }
 
 /// The state file of machine `vm`, in the lab's state folder.
@@ -216,8 +251,9 @@ impl Tail {
     }
 }
 
-/// `runs/exec/<id>/` of one `wtl exec`: its output as it arrives, and `result.json` (written
-/// when dropped: `status` "error" when the command's end was never seen).
+/// `runs/exec/<id>/` of one `wtl exec`: its output as it arrives, and `result.json` (`status`
+/// "running", with this process's `pid`, until it is dropped: "error" when the command's end was
+/// never seen).
 struct ExecRecord {
     dir: PathBuf,
     out: Option<std::fs::File>,
@@ -230,23 +266,30 @@ impl ExecRecord {
         let _ = std::fs::create_dir_all(&dir);
         crate::jobrec::set_run_dir(&dir);
         let open = |n: &str| std::fs::File::create(dir.join(n)).ok();
-        ExecRecord {
-            out: open("stdout.txt"),
-            err: open("stderr.txt"),
-            result: json!({
-                "id": id,
-                "machine": machine,
-                "as": who,
-                "program": program,
-                "args": args,
-                "started_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                "status": "error",
-                "exit": Value::Null,
-                "exit_code": Value::Null,
-                "wtl_exit": EXIT_ERROR,
-                "secs": Value::Null,
-            }),
-            dir,
+        let result = json!({
+            "id": id,
+            "machine": machine,
+            "as": who,
+            "program": program,
+            "args": args,
+            "started_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "status": "error",
+            "exit": Value::Null,
+            "exit_code": Value::Null,
+            "wtl_exit": EXIT_ERROR,
+            "secs": Value::Null,
+        });
+        let mut running = result.clone();
+        running["status"] = Value::from("running");
+        running["pid"] = Value::from(std::process::id());
+        let rec = ExecRecord { out: open("stdout.txt"), err: open("stderr.txt"), result, dir };
+        rec.write(&running);
+        rec
+    }
+
+    fn write(&self, result: &Value) {
+        if let Ok(j) = serde_json::to_string_pretty(result) {
+            let _ = write_file(&self.dir.join("result.json"), format!("{}\n", j));
         }
     }
 
@@ -273,31 +316,28 @@ impl Drop for ExecRecord {
     fn drop(&mut self) {
         self.out = None;
         self.err = None;
-        if let Ok(j) = serde_json::to_string_pretty(&self.result) {
-            let _ = write_file(&self.dir.join("result.json"), format!("{}\n", j));
-        }
+        self.write(&self.result);
     }
 }
 
-/// `<machine>.exec.lock`: one `wtl exec` at a time per machine (the exec drive holds one
-/// request). Removed when dropped.
-struct Lock(PathBuf);
-
-impl Lock {
-    fn take(path: PathBuf, vm: &str) -> Result<Lock> {
-        if let Some(pid) = read_trim(&path).and_then(|s| s.trim().parse::<u32>().ok()) {
-            if pid != std::process::id() && sys::pid_alive(pid) {
-                bail!("another wtl exec is running on {} (pid {}); wait for it, or stop it", vm, pid);
-            }
-        }
-        write_file(&path, format!("{}\n", std::process::id()))?;
-        Ok(Lock(path))
-    }
+/// A file that is only locked: never written, never deleted (another process may be waiting on
+/// it), its lock freed as it is closed.
+fn lock_file(path: &Path) -> Result<File> {
+    File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .with_context(|| format!("cannot open {}", path.display()))
 }
 
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+/// The lock on F, exclusive, if nobody has one.
+fn try_exclusive(f: &File) -> Result<bool> {
+    match f.try_lock() {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(e)) => Err(e).context("cannot lock the machine's drives"),
     }
 }
 
@@ -361,10 +401,66 @@ impl MultiLab {
         write_file(&self.st(&state_file(vm)), format!("{}\n", serde_json::to_string_pretty(s)?))
     }
 
+    fn exec_state(&self, vm: &str) -> Result<ExecState> {
+        let sf = self.st(&state_file(vm));
+        match std::fs::read_to_string(&sf) {
+            Ok(t) => serde_json::from_str(&t).with_context(|| format!("bad {}", sf.display())),
+            Err(_) => bail!(
+                "{} has no exec drive: it was started by an older wtl, or had no CD-ROM slot left (wtl stop --lab {}, then wtl start --lab {})",
+                vm,
+                self.arg,
+                self.arg
+            ),
+        }
+    }
+
+    /// The turn to change `vm`'s discs, waited for: `<vm>.exec.lock`, held exclusive until it is
+    /// dropped. The exec drive holds one request, so one `wtl exec` at a time has it, from before
+    /// it reads the machine's [`ExecState`] until the guest has read its request.
+    fn exec_turn(&self, vm: &str, until: Instant) -> Result<File> {
+        let f = lock_file(&self.st(&format!("{}.exec.lock", vm)))?;
+        let since = Instant::now();
+        let mut told = false;
+        while !try_exclusive(&f)? {
+            if !told && since.elapsed() > Duration::from_secs(5) {
+                log(&format!("waiting for another wtl exec on {}", vm));
+                told = true;
+            }
+            self.exec_nap(vm, until, 0.1, "another wtl exec")?;
+        }
+        Ok(f)
+    }
+
+    /// Wait SECS for what `vm` is busy with; an error when it is off, at Ctrl-C, or past UNTIL.
+    fn exec_nap(&self, vm: &str, until: Instant, secs: f64, busy: &str) -> Result<()> {
+        if Instant::now() >= until {
+            bail!("{} was busy with {} for too long; the command was not run", vm, busy);
+        }
+        if self.vm_pid(vm).is_none() {
+            bail!("{} is not running any more", vm);
+        }
+        if !sys::nap(secs) {
+            crate::jobrec::mark_cancelled();
+            return Err(Exit(EXIT_CANCELLED).into());
+        }
+        Ok(())
+    }
+
+    /// Put the request `req` into `vm`'s exec drive, in the disc `<vm>.exec-<tag>.iso`. The caller
+    /// has the turn.
+    fn exec_request(&self, vm: &str, tag: &str, req: &impl Serialize) -> Result<()> {
+        let mut state = self.exec_state(vm)?;
+        let disc = self.exec_disc(vm, tag, req)?;
+        self.change_disc(vm, &state.drive, &disc)?;
+        state.drive = file_name(&disc.to_string_lossy()).to_string();
+        self.save_exec_state(vm, &state)
+    }
+
     /// Put the disc `new` into the drive of `vm` that holds `current` (a file name in the state
-    /// folder), with QMP; then delete `current`.
+    /// folder), with QMP; then delete `current`. QEMU answers once what the guest reads from the
+    /// drive is read, which on a busy host takes longer than a question does.
     fn change_disc(&self, vm: &str, current: &str, new: &Path) -> Result<()> {
-        let mut q = self.qmp(vm).ok_or_else(|| anyhow!("cannot reach {}'s QEMU monitor", vm))?;
+        let mut q = self.qmp_within(vm, 60)?;
         let blocks = q.cmd("query-block", None)?;
         let dev = blocks
             .as_array()
@@ -376,34 +472,39 @@ impl MultiLab {
             Some(d) => args["device"] = Value::from(d),
             None => args["id"] = dev["qdev"].clone(),
         }
-        if q.cmd("blockdev-change-medium", Some(args.clone())).is_err() {
+        let mut changed = q.cmd("blockdev-change-medium", Some(args.clone()));
+        if changed.as_ref().is_err_and(is_reply_error) {
             // the guest may have locked the tray: open it anyway
             args["force"] = Value::from(true);
-            q.cmd("blockdev-change-medium", Some(args)).with_context(|| format!("{}: changing the disc {}", vm, current))?;
+            changed = q.cmd("blockdev-change-medium", Some(args));
         }
+        changed.with_context(|| format!("{}: changing the disc {}", vm, current))?;
         let _ = std::fs::remove_file(self.st(current));
         Ok(())
     }
 
     /// Wait until `vm` takes exec requests: a LAB_EXEC_READY after its last logon. A machine
-    /// still running a run's steps sends it when they are done.
-    fn wait_exec_ready(&self, vm: &str, serial: &Path) -> Result<()> {
-        let mut ready = false;
+    /// still running a run's steps sends it when they are done. Returns whether its commands run
+    /// side by side, and may be scripts (`many=1`); a guest started by wtl 0.11.0 or older takes
+    /// one program at a time.
+    fn wait_exec_ready(&self, vm: &str, serial: &Path) -> Result<bool> {
+        let many = |e: &Event| e.get("many") == Some("1");
+        let mut ready = None;
         // the lab script's failure since the last logon: the machine still takes commands
         // right after it (lab.ps1 stays for a look), or it never will (an older guest)
         let mut failed: Option<String> = None;
         if let Ok(data) = std::fs::read(serial) {
             for line in data.split(|&b| b == b'\n') {
                 match outputs::parse_event(&String::from_utf8_lossy(line)) {
-                    Some(e) if e.name == "AGENT_START" => (ready, failed) = (false, None),
-                    Some(e) if e.name == "LAB_EXEC_READY" => ready = true,
+                    Some(e) if e.name == "AGENT_START" => (ready, failed) = (None, None),
+                    Some(e) if e.name == "LAB_EXEC_READY" => ready = Some(many(&e)),
                     Some(e) if e.name == "LAB_FAIL" => failed = Some(e.text),
                     _ => {}
                 }
             }
         }
-        if ready {
-            return Ok(());
+        if let Some(many) = ready {
+            return Ok(many);
         }
         let grace = Duration::from_secs(60 * self.slow(vm) as u64);
         let mut fail_by = failed.as_ref().map(|_| Instant::now() + grace);
@@ -415,7 +516,7 @@ impl MultiLab {
         while Instant::now() < until {
             for e in tail.events() {
                 match e.name.as_str() {
-                    "LAB_EXEC_READY" => return Ok(()),
+                    "LAB_EXEC_READY" => return Ok(many(&e)),
                     "AGENT_START" => (failed, fail_by) = (None, None),
                     "LAB_FAIL" => {
                         failed = Some(e.text.clone());
@@ -441,27 +542,67 @@ impl MultiLab {
         bail!("{} did not get ready for commands within {} minutes", vm, 30 * self.slow(vm))
     }
 
-    /// Refresh `vm`'s mounted drives whose host folder changed; returns their letters.
-    fn refresh_mounts(&self, vm: &str, state: &mut ExecState, tag: &str) -> Result<Vec<String>> {
-        let mut done = Vec::new();
-        for m in &mut state.mounts {
-            let src = PathBuf::from(&m.host);
+    /// `vm`'s mounted drives whose host folder changed: the place of each in `state.mounts`, and
+    /// the folder's fingerprint now.
+    fn stale_mounts(&self, vm: &str, state: &ExecState) -> Result<Vec<(usize, String)>> {
+        let mut stale = Vec::new();
+        for (i, m) in state.mounts.iter().enumerate() {
+            let src = Path::new(&m.host);
             if !src.is_dir() {
                 bail!("mount source is not a directory any more: {} (drive {}: on {})", m.host, m.letter, vm);
             }
-            let stamp = fingerprint(&src);
-            if stamp == m.stamp {
-                continue;
+            let stamp = fingerprint(src);
+            if stamp != m.stamp {
+                stale.push((i, stamp));
             }
-            let iso = self.st(&format!("mount-{}-{}.{}.iso", vm, m.letter, tag));
-            mkiso::make_iso(&src, &iso, &format!("WTL{}", m.letter)).with_context(|| format!("mkiso drive {}: for {}", m.letter, vm))?;
-            self.change_disc(vm, &m.iso, &iso)?;
-            m.iso = file_name(&iso.to_string_lossy()).to_string();
-            m.stamp = stamp;
-            log(&format!("  {} mount {}: <- {} (refreshed, {})", vm, m.letter, m.host, util::human_size(util::disk_usage(&src))));
-            done.push(m.letter.clone());
         }
-        Ok(done)
+        Ok(stale)
+    }
+
+    /// Refresh `vm`'s mounted drives whose host folder changed; returns their letters. A program
+    /// that runs reads from its drive, so the discs are changed once none does: `busy`
+    /// (`<vm>.exec.busy`) is held shared by every `wtl exec` while its program runs. The turn is
+    /// given back while that is waited for, so other commands go on.
+    fn refresh_mounts(&self, vm: &str, turn: &mut Option<File>, busy: &File, until: Instant, tag: &str) -> Result<Vec<String>> {
+        let mut told = false;
+        loop {
+            let mut state = self.exec_state(vm)?;
+            let stale = self.stale_mounts(vm, &state)?;
+            if stale.is_empty() {
+                return Ok(Vec::new());
+            }
+            if try_exclusive(busy)? {
+                let mut done = Vec::new();
+                for (i, stamp) in stale {
+                    let m = &mut state.mounts[i];
+                    let src = PathBuf::from(&m.host);
+                    let iso = self.st(&format!("mount-{}-{}.{}.iso", vm, m.letter, tag));
+                    mkiso::make_iso(&src, &iso, &format!("WTL{}", m.letter))
+                        .with_context(|| format!("mkiso drive {}: for {}", m.letter, vm))?;
+                    self.change_disc(vm, &m.iso, &iso)?;
+                    m.iso = file_name(&iso.to_string_lossy()).to_string();
+                    m.stamp = stamp;
+                    let size = util::human_size(util::disk_usage(&src));
+                    log(&format!("  {} mount {}: <- {} (refreshed, {})", vm, m.letter, m.host, size));
+                    done.push(m.letter.clone());
+                    self.save_exec_state(vm, &state)?;
+                }
+                busy.unlock().context("cannot unlock the machine's drives")?;
+                return Ok(done);
+            }
+            if !told {
+                let changed: Vec<String> = stale.iter().map(|(i, _)| format!("{}:", state.mounts[*i].letter)).collect();
+                log(&format!(
+                    "the files of {} changed, and a program that runs on {} may read from it: waiting for it to end",
+                    changed.join(" "),
+                    vm
+                ));
+                told = true;
+            }
+            *turn = None;
+            self.exec_nap(vm, until, 1.0, "a program that may read from its changed drives")?;
+            *turn = Some(self.exec_turn(vm, until)?);
+        }
     }
 }
 
@@ -513,38 +654,41 @@ impl MultiLab {
         if x.timeout <= 0 {
             bail!("--timeout must be more than 0");
         }
-        if let crate::labdef::RunKind::Bad(why) = crate::labdef::run_kind(&x.program) {
+        if let (None, crate::labdef::RunKind::Bad(why)) = (&x.script, crate::labdef::run_kind(&x.program)) {
             bail!("program {:?} {}", x.program, why);
         }
         let (as_, user, password) = self.exec_identity(vm, x.as_.as_deref())?;
         if !self.machine_running(&name) {
             bail!("{} is not running (wtl start --lab {} starts it)", name, self.arg);
         }
-        let sf = self.st(&state_file(&name));
-        let mut state: ExecState = match std::fs::read_to_string(&sf) {
-            Ok(t) => serde_json::from_str(&t).with_context(|| format!("bad {}", sf.display()))?,
-            Err(_) => bail!(
-                "{} has no exec drive: it was started by an older wtl, or had no CD-ROM slot left (wtl stop --lab {}, then wtl start --lab {})",
+        self.exec_state(&name)?;
+        sys::install_interrupt_handler();
+        let serial = self.st(&format!("{}.serial.log", name));
+        let many = self.wait_exec_ready(&name, &serial)?;
+        if x.script.is_some() && !many {
+            bail!(
+                "{} was started by an older wtl, and takes no script (wtl stop --lab {}, then wtl start --lab {})",
                 name,
                 self.arg,
                 self.arg
-            ),
-        };
-        let _lock = Lock::take(self.st(&format!("{}.exec.lock", name)), &name)?;
-        sys::install_interrupt_handler();
-        let serial = self.st(&format!("{}.serial.log", name));
-        self.wait_exec_ready(&name, &serial)?;
+            );
+        }
 
         let id = envs::random_hex(8);
-        let mut letters = if x.refresh { self.refresh_mounts(&name, &mut state, &id)? } else { Vec::new() };
-        self.save_exec_state(&name, &state)?;
+        let slow = self.slow(&name) as u64;
+        let until = Instant::now() + WAIT_DRIVES;
+        let busy = lock_file(&self.st(&format!("{}.exec.busy", name)))?;
+        let mut turn = Some(self.exec_turn(&name, until)?);
+        let mut letters = if x.refresh { self.refresh_mounts(&name, &mut turn, &busy, until, &id)? } else { Vec::new() };
+        busy.lock_shared().context("cannot lock the machine's drives")?;
         // the drives' letters are set again on every exec: a cheap no-op when they are in place
+        let state = self.exec_state(&name)?;
         for m in &state.mounts {
             if !letters.contains(&m.letter) {
                 letters.push(m.letter.clone());
             }
         }
-        let path = guest_path(&x.program);
+        let path = if x.script.is_some() { x.program.clone() } else { guest_path(&x.program) };
         let args = x.args.clone();
         let mut env = self.run_vars.iter().map(|v| (v.name.clone(), v.value.clone())).collect::<IndexMap<_, _>>();
         env.extend(self.instance_env(vm));
@@ -559,19 +703,23 @@ impl MultiLab {
             timeout: x.timeout,
             letters: letters.iter().map(String::as_str).collect(),
             env,
+            script: x.script.as_deref().map(|s| s.trim_start_matches('\u{feff}')).unwrap_or(""),
+            // in the root of its first drive, where a run file's paths begin
+            at: state.mounts.first().filter(|_| x.script.is_some()).map(|m| format!("{}:\\", m.letter)).unwrap_or_default(),
         };
+        if pyjson::dumps(&req).len() > MAX_REQUEST {
+            bail!("the script is too long to send ({} bytes): put it on a mounted folder and --run it", req.script.len());
+        }
         let who = if as_ == "user" { user.clone() } else { as_.clone() };
         let shown = if args.is_empty() { path.clone() } else { format!("{} {}", path, args) };
 
-        let mut rec = ExecRecord::new(self.exec_results_dir(&id), &id, &name, &who, &path, &args);
+        let dir = x.results.clone().unwrap_or_else(|| self.exec_results_dir(&id));
+        let mut rec = ExecRecord::new(dir, &id, &name, &who, &path, &args);
         let mut tail = Tail::at_end(&serial);
-        let disc = self.exec_disc(&name, &id, &req)?;
-        self.change_disc(&name, &state.drive, &disc)?;
-        state.drive = file_name(&disc.to_string_lossy()).to_string();
-        self.save_exec_state(&name, &state)?;
+        self.exec_request(&name, &id, &req)?;
         log(&format!("[{} {}] {}", name, who, shown));
 
-        let slow = self.slow(&name) as u64;
+        let cid = format!("{}c", id);
         let (sout, serr) = (format!("x{}out", id), format!("x{}err", id));
         let mut started: Option<Instant> = None;
         let sent = Instant::now();
@@ -579,11 +727,26 @@ impl MultiLab {
         let (mut stdout, mut stderr) = (std::io::stdout(), std::io::stderr());
         loop {
             for e in tail.events() {
+                if e.name == "LAB_EXEC_CANCEL" && e.get("id") == Some(cid.as_str()) {
+                    turn = None;
+                    if started.is_none() {
+                        // it read the cancel and never the request
+                        crate::jobrec::mark_cancelled();
+                        rec.finish("cancelled", EXIT_CANCELLED, None);
+                        return Ok(EXIT_CANCELLED);
+                    }
+                }
                 if e.get("id").is_some_and(|i| i != id) {
                     continue;
                 }
                 match e.name.as_str() {
-                    "LAB_EXEC_START" => started = Some(Instant::now()),
+                    "LAB_EXEC_START" => {
+                        started = Some(Instant::now());
+                        // it has read the disc: the next command may come in, if it runs beside this one
+                        if many {
+                            turn = None;
+                        }
+                    }
                     "OUTPUT" => {
                         let (to, keep): (&mut dyn Write, &mut Option<std::fs::File>) = match e.get("stream") {
                             Some(s) if s == sout => (&mut stdout, &mut rec.out),
@@ -633,7 +796,9 @@ impl MultiLab {
                         }
                         rec.finish(&exit, code, secs.parse().ok());
                         drop(rec);
-                        self.prune_exec_results();
+                        if x.results.is_none() {
+                            self.prune_exec_results();
+                        }
                         return Ok(code);
                     }
                     "AGENT_START" | "LAB_FAIL" if e.get("id").is_none() => {
@@ -649,12 +814,11 @@ impl MultiLab {
             if sys::interrupted() && cancel_at.is_none() {
                 cancel_at = Some(Instant::now());
                 warn("Ctrl-C: stopping the command (Ctrl-C again leaves it running)");
-                let cid = format!("{}c", id);
-                let disc = self.exec_disc(&name, &cid, &json!({ "id": cid, "cancel": id }))?;
-                self.change_disc(&name, &state.drive, &disc)?;
-                state.drive = file_name(&disc.to_string_lossy()).to_string();
-                self.save_exec_state(&name, &state)?;
                 crate::sys::reset_interrupted();
+                if turn.is_none() {
+                    turn = Some(self.exec_turn(&name, Instant::now() + Duration::from_secs(120 * slow))?);
+                }
+                self.exec_request(&name, &cid, &json!({ "id": cid, "cancel": id }))?;
             }
             if let Some(t) = cancel_at {
                 if sys::interrupted() || t.elapsed() > Duration::from_secs(30 * slow) {
@@ -667,10 +831,7 @@ impl MultiLab {
             match started {
                 None if sent.elapsed() > Duration::from_secs(120 * slow) => {
                     // never taken: an empty request back in the drive, so it is not run later
-                    let disc = self.exec_disc(&name, &format!("{}n", id), &json!({ "id": "" }))?;
-                    self.change_disc(&name, &state.drive, &disc)?;
-                    state.drive = file_name(&disc.to_string_lossy()).to_string();
-                    self.save_exec_state(&name, &state)?;
+                    self.exec_request(&name, &format!("{}n", id), &json!({ "id": "" }))?;
                     bail!("{} did not take the command within {} s", name, 120 * slow);
                 }
                 Some(t) if t.elapsed() > Duration::from_secs(x.timeout as u64 + 300 * slow) => {

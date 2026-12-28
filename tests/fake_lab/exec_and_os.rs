@@ -145,7 +145,18 @@
         c.has(&outs[i].1, "solo has no machine WS9 (machines: WS1)");
         let i = run(cx, outs, &["exec", "--lab", "solo"], &[]);
         c.code(&outs[i].1, 125);
-        c.has(&outs[i].1, "wtl exec needs --run PROGRAM");
+        c.has(&outs[i].1, "wtl exec needs --run PROGRAM, --powershell TEXT or --powershell-file FILE");
+        for (args, says) in [
+            (vec!["--run", "cmd", "--powershell", "dir"], "either --run or a script, not both"),
+            (vec!["--powershell", "dir", "--powershell-file", "x.ps1"], "either --powershell or --powershell-file, not both"),
+            (vec!["--powershell", "dir", "--args", "x"], "--args goes with --run; a script takes none"),
+            (vec!["--powershell", " \n"], "the script is empty"),
+            (vec!["--powershell-file", "nosuch.ps1"], "--powershell-file nosuch.ps1"),
+        ] {
+            let i = run(cx, outs, &[vec!["exec", "--lab", "solo"], args].concat(), &[]);
+            c.code(&outs[i].1, 125);
+            c.has(&outs[i].1, says);
+        }
         let i = run(cx, outs, &["exec", "--run", "cmd"], &[]);
         c.code(&outs[i].1, 125);
         c.has(&outs[i].1, "wtl exec needs --lab LAB or --config FILE");
@@ -182,6 +193,130 @@
         c.code(&outs[i].1, 0);
         c.no_file(&st.join("WS1.qcow2"));
         c.ok(!exec_runs(&st).is_empty(), "reset keeps the exec results");
+        c.ok(cx.live_fakes().is_empty(), format!("still running: {:?}", cx.live_fakes()));
+    });
+
+    scenario(&mut cx, "exec: commands side by side; changed files wait for them; scripts; --results", &|cx, c, outs| {
+        // `wtl exec ARGS` in the background, once the guest has started it
+        fn on(cx: &Ctx, c: &mut Check, serial: &Path, args: &[&str], mark: &str) -> std::process::Child {
+            let seen = || std::fs::read_to_string(serial).unwrap_or_default().matches(mark).count();
+            let before = seen();
+            let child = cx.spawn_lab(&[&["exec", "--lab", "solo"], args].concat(), &[]);
+            let end = Instant::now() + Duration::from_secs(30);
+            while seen() == before && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            c.ok(seen() > before, format!("{:?} never started", args));
+            child
+        }
+        fn interrupt(child: &std::process::Child) {
+            let _ = Command::new("kill").args(["-INT", &child.id().to_string()]).status();
+        }
+        // how it ended: its exit code, and all it said
+        fn end_of(child: std::process::Child) -> (i32, String) {
+            let o = child.wait_with_output().unwrap();
+            (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned())
+        }
+        let app = cx.tmp.join("sideapp");
+        let _ = std::fs::remove_dir_all(&app);
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("hang.bat"), "FAKE_HANG\r\n").unwrap();
+        std::fs::write(app.join("t.bat"), "version one\r\n").unwrap();
+        let mount = format!("X={}", app.display());
+        let st = cx.state("solo");
+        let serial = st.join("WS1.serial.log");
+        let i = run(cx, outs, &["build", "--lab", "solo"], &[]);
+        c.code(&outs[i].1, 0);
+        let i = run(cx, outs, &["reset", "--lab", "solo"], &[]);
+        c.code(&outs[i].1, 0);
+        let i = run(cx, outs, &["start", "--lab", "solo", "--mount", &mount], &[]);
+        c.code(&outs[i].1, 0);
+
+        // two that run on, and a third beside them; its results where it was told to keep them
+        let hang = "path=X:\\hang.bat";
+        let one = on(cx, c, &serial, &["--run", "X:/hang.bat", "--timeout", "10m"], hang);
+        let two = on(cx, c, &serial, &["--as", "system", "--run", "X:/hang.bat", "--timeout", "10m"], hang);
+        let kept = cx.tmp.join("kept/one");
+        let file = cx.tmp.join("cfg/check.ps1");
+        std::fs::write(&file, "\u{feff}# what it is\r\nGet-Date\r\nFAKE_EXIT=3\r\n").unwrap();
+        let i = run(cx, outs, &["exec", "--lab", "solo", "--powershell-file", "check.ps1", "--results", kept.to_str().unwrap()], &[]);
+        let o = &outs[i].1;
+        c.code(o, 3);
+        c.has(o, "[WS1 logon] check.ps1 -> exit 3");
+        c.ok(o.stdout.contains("in X:\\\r\n# what it is\r\nGet-Date"), format!("the script, in X:, without its mark: {:?}", o.stdout));
+        let r: Value = serde_json::from_str(&std::fs::read_to_string(kept.join("result.json")).unwrap_or_default()).unwrap_or(Value::Null);
+        c.ok(s(&r, "status") == "failed" && r["exit_code"] == json!(3) && s(&r, "program") == "check.ps1", format!("--results: {}", r));
+        c.ok(std::fs::read_to_string(kept.join("stdout.txt")).is_ok_and(|t| t.contains("Get-Date")), "--results: stdout.txt");
+        // the text itself: the log calls it by its first line
+        let i = run(cx, outs, &["exec", "--lab", "solo", "--powershell", "# a note\n'first'\n'second'"], &[]);
+        c.code(&outs[i].1, 0);
+        c.has(&outs[i].1, "[WS1 logon] 'first' ... -> exit 0");
+        c.has(&outs[i].1, "'second'");
+        // the results of those that run say so, with the pid of their wtl
+        let running: Vec<Value> = std::fs::read_dir(st.join("runs/exec"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| serde_json::from_str::<Value>(&std::fs::read_to_string(e.path().join("result.json")).ok()?).ok())
+            .filter(|r| s(r, "status") == "running")
+            .collect();
+        let pids: Vec<u64> = running.iter().filter_map(|r| r["pid"].as_u64()).collect();
+        c.ok(
+            pids.len() == 2 && [one.id(), two.id()].iter().all(|p| pids.contains(&(*p as u64))),
+            format!("results that run: {:?}", running),
+        );
+
+        // a changed file: it waits for those two, and holds up no other
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(app.join("t.bat"), "version two, longer\r\n").unwrap();
+        let waits = cx.spawn_lab(&["exec", "--lab", "solo", "--run", "X:/t.bat"], &[]);
+        std::thread::sleep(Duration::from_millis(1500));
+        let i = run(cx, outs, &["exec", "--lab", "solo", "--no-refresh", "--run", "X:/t.bat"], &[]);
+        c.code(&outs[i].1, 0);
+        c.has(&outs[i].1, "version one");
+        // one of them stopped, the other runs on
+        interrupt(&one);
+        let (code, said) = end_of(one);
+        c.ok(code == 130 && said.contains("stopped (Ctrl-C)"), format!("the first stopped: {} {}", code, said));
+        let ran = std::fs::read_to_string(&serial).unwrap_or_default().matches("path=X:\\t.bat").count();
+        c.ok(ran == 1, format!("the one with changed files waited for the second: {} runs", ran));
+        interrupt(&two);
+        let (code, said) = end_of(two);
+        c.ok(code == 130 && said.contains("stopped (Ctrl-C)"), format!("the second stopped: {} {}", code, said));
+        let (code, said) = end_of(waits);
+        c.ok(
+            code == 0
+                && said.contains("the files of X: changed, and a program that runs on WS1 may read from it: waiting for it to end")
+                && said.contains("version two, longer"),
+            format!("then it ran, with the new files: {} {}", code, said),
+        );
+        let left: Vec<String> = std::fs::read_dir(&st)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".exec-") || n.starts_with("mount-"))
+            .collect();
+        c.ok(left.len() == 2, format!("one exec disc and one mount disc left: {:?}", left));
+
+        // a guest of an older wtl runs one at a time: the next waits, and it takes no script
+        let i = run(cx, outs, &["reset", "--lab", "solo"], &[]);
+        c.code(&outs[i].1, 0);
+        let i = run(cx, outs, &["start", "--lab", "solo", "--mount", &mount], &[("FAKE_OLD_EXEC", "1")]);
+        c.code(&outs[i].1, 0);
+        let one = on(cx, c, &serial, &["--run", "X:/hang.bat", "--timeout", "3s"], hang);
+        let i = run(cx, outs, &["exec", "--lab", "solo", "--powershell", "dir"], &[]);
+        c.code(&outs[i].1, 125);
+        c.has(&outs[i].1, "WS1 was started by an older wtl, and takes no script");
+        let i = run(cx, outs, &["exec", "--lab", "solo", "--run", "X:/t.bat"], &[]);
+        c.code(&outs[i].1, 0);
+        let log = std::fs::read_to_string(&serial).unwrap_or_default();
+        let done = log.find("exit=timeout").unwrap_or(usize::MAX);
+        c.ok(log.find("path=X:\\t.bat").is_some_and(|p| p > done), "it ran after the first had ended");
+        c.ok(end_of(one).0 == 124, "the first ran to its timeout");
+        let i = run(cx, outs, &["reset", "--lab", "solo"], &[]);
+        c.code(&outs[i].1, 0);
+        c.no_file(&st.join("WS1.exec.lock"));
+        c.no_file(&st.join("WS1.exec.busy"));
         c.ok(cx.live_fakes().is_empty(), format!("still running: {:?}", cx.live_fakes()));
     });
 

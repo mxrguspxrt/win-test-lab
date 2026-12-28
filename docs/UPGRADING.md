@@ -143,7 +143,8 @@ They keep working, with no step to take:
   or a `cmd` built-in (`ipconfig`, `dir`), not only a path with a drive (Server 2012 R2 and
   newer).
 - Labs built before keep their SYSTEM worker (it is part of the saved state); the new ways of
-  starting a program still work on them. `wtl rebuild --lab L` gives a lab the current worker.
+  starting a program still work on them. On Server 2012 R2 and newer it starts the current one
+  at each boot; `wtl rebuild --lab L` gives a lab the current worker.
 
 Two 0.8.0 bugs are gone with this: rebuilding an environment could make the copies made from
 it unreadable, and a copy of an environment that had changed could get its old contents.

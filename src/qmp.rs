@@ -57,8 +57,31 @@ impl std::fmt::Display for ReplyError {
 
 impl std::error::Error for ReplyError {}
 
-fn is_reply_error(e: &anyhow::Error) -> bool {
+pub fn is_reply_error(e: &anyhow::Error) -> bool {
     e.downcast_ref::<ReplyError>().is_some()
+}
+
+/// QEMU took the connection or the command and said nothing for this long: it hangs, or is
+/// busy with something that blocks it. The connection is no good after it: a late answer would
+/// be read as the next command's.
+#[derive(Debug)]
+pub struct Silent(pub Duration);
+
+impl std::fmt::Display for Silent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "QEMU's monitor did not answer within {} s", self.0.as_secs())
+    }
+}
+
+impl std::error::Error for Silent {}
+
+/// An I/O error of the monitor's connection; its timeout as [`Silent`].
+fn io_error(e: std::io::Error, timeout: Duration) -> anyhow::Error {
+    use std::io::ErrorKind::{TimedOut, WouldBlock};
+    match e.kind() {
+        WouldBlock | TimedOut => Silent(timeout).into(),
+        _ => e.into(),
+    }
 }
 
 trait Stream: Read + Write + Send {}
@@ -66,6 +89,7 @@ impl<T: Read + Write + Send> Stream for T {}
 
 pub struct Qmp {
     r: BufReader<Box<dyn Stream>>,
+    timeout: Duration,
 }
 
 impl Qmp {
@@ -81,7 +105,7 @@ impl Qmp {
             }
             Addr::Unix(p) => unix_connect(p, timeout)?,
         };
-        let mut q = Qmp { r: BufReader::new(s) };
+        let mut q = Qmp { r: BufReader::new(s), timeout };
         let greet = q.recv()?;
         ensure!(greet.get("QMP").is_some(), "no QMP greeting: {}", greet);
         q.cmd("qmp_capabilities", None)?;
@@ -91,7 +115,7 @@ impl Qmp {
     fn recv(&mut self) -> Result<Value> {
         loop {
             let mut line = Vec::new();
-            if self.r.read_until(b'\n', &mut line)? == 0 {
+            if self.r.read_until(b'\n', &mut line).map_err(|e| io_error(e, self.timeout))? == 0 {
                 bail!("connection closed");
             }
             let s = String::from_utf8_lossy(&line);
@@ -110,7 +134,7 @@ impl Qmp {
         }
         let mut line = msg.to_string();
         line.push('\n');
-        self.r.get_mut().write_all(line.as_bytes())?;
+        self.r.get_mut().write_all(line.as_bytes()).map_err(|e| io_error(e, self.timeout))?;
         loop {
             let mut r = self.recv()?;
             if r.get("event").is_some() {
@@ -145,10 +169,11 @@ impl Qmp {
         })
     }
 
-    /// `quit`: QEMU may close the socket before it answers; that counts as success.
+    /// `quit`: QEMU may close the socket before it answers; that counts as success. One that
+    /// says nothing does not: it hangs, and will not end by itself.
     pub fn quit(&mut self) -> Result<()> {
         match self.cmd("quit", None) {
-            Err(e) if is_reply_error(&e) => Err(e),
+            Err(e) if is_reply_error(&e) || e.downcast_ref::<Silent>().is_some() => Err(e),
             _ => Ok(()),
         }
     }
@@ -402,5 +427,37 @@ mod tests {
         assert_eq!(Addr::parse("tcp:127.0.0.1:4444"), Addr::Tcp("127.0.0.1:4444".into()));
         assert_eq!(Addr::parse("/x/dc.qmp"), Addr::Unix("/x/dc.qmp".into()));
         assert_eq!(Addr::Unix("/a,b".into()).qemu_arg(), "unix:/a,,b");
+    }
+
+    /// A monitor that greets, takes the capabilities, then does THEN with the connection.
+    fn monitor(then: fn(std::net::TcpStream)) -> Addr {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = Addr::Tcp(l.local_addr().unwrap().to_string());
+        std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            c.write_all(b"{\"QMP\": {}}\r\n").unwrap();
+            let mut line = String::new();
+            BufReader::new(c.try_clone().unwrap()).read_line(&mut line).unwrap();
+            c.write_all(b"{\"return\": {}}\r\n").unwrap();
+            then(c);
+        });
+        addr
+    }
+
+    /// A QEMU that hangs has not quit; one that closes the connection has.
+    #[test]
+    fn a_silent_monitor_did_not_quit() {
+        let t = Duration::from_millis(300);
+        let mut q = Qmp::connect(
+            &monitor(|c| {
+                std::thread::sleep(Duration::from_secs(3));
+                drop(c);
+            }),
+            t,
+        )
+        .unwrap();
+        assert!(q.quit().unwrap_err().downcast_ref::<Silent>().is_some());
+        let mut q = Qmp::connect(&monitor(drop), t).unwrap();
+        assert!(q.quit().is_ok());
     }
 }

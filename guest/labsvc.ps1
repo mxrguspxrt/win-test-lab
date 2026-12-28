@@ -13,13 +13,27 @@
 #   request  C:\WTL\svc\<id>.req.json   {"action":"mount","letter":"X","reserved":"XYF"}   (reserved: the run's letters)
 #                                       {"action":"run","path":"X:\\a.bat","cwd":"X:\\","timeout":60,"out":"...","err":"...",
 #                                        "env":{"WTL_OS":"..."}}   (env: the run's vars, set for the program)
+#                                       {"action":"stop","id":"<the id of a run>"}   {"action":"hello"}
 #   result   C:\WTL\svc\<id>.res.json   {"ok":true,...} | {"ok":true,"exit":N,"secs":S} | {"ok":false,"error":".."}
 #
-# The worker writes <id>.res.json then deletes <id>.req.json. It loops forever.
+# The programs of `run` requests run side by side: such a request is deleted as its program
+# starts and answered when it ended, the others answered at once. It loops forever.
+#
+# This file is as old as the lab it is baked into, so a newer lab.ps1 asks it to start the
+# labsvc.ps1 of its own control disc beside it, on a queue of its own (Use-LabWorker there):
+#   labsvc.ps1 -Queue C:\WTL\svc2 -Detach   starts itself again as a program of its own, and ends
+param([string]$Queue = 'C:\WTL\svc', [switch]$Detach)
 
 $ErrorActionPreference = 'Stop'
-$SvcDir = 'C:\WTL\svc'
+$SvcDir = $Queue
 $LogFile = 'C:\WTL\labsvc.log'
+
+if ($Detach) {
+    # through the shell: it inherits none of the files this one's input and output are
+    $again = '-NoProfile -ExecutionPolicy Bypass -File "' + $MyInvocation.MyCommand.Path + '" -Queue "' + $Queue + '"'
+    Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -WindowStyle Hidden -ArgumentList $again
+    exit 0
+}
 
 function Write-SvcLog([string]$Text) {
     try { [System.IO.File]::AppendAllText($LogFile, ((Get-Date).ToString('yyyy-MM-dd HH:mm:ss') + " $Text`r`n")) } catch { }
@@ -110,7 +124,12 @@ function Restore-SvcEnv($Old) {
     foreach ($k in $Old.Keys) { [Environment]::SetEnvironmentVariable($k, $Old[$k], 'Process') }
 }
 
-function Invoke-SvcRun($Req) {
+# The programs that run, one hashtable each: req (the request's file), t0, deadline, keep, stop,
+# stdin (its input's file), and proc (a .NET process) or h (what WtlRunAs.Start returned).
+$script:Going = @()
+
+# Start the program of a `run` request; its entry for $script:Going.
+function Start-SvcRun($Req) {
     $path = [string]$Req.path
     $cwd = [string]$Req.cwd
     $timeout = 60; if ($Req.timeout) { try { $timeout = [int]$Req.timeout } catch { } }
@@ -122,44 +141,65 @@ function Invoke-SvcRun($Req) {
     $runDomain = [string]$Req.domain
     $keepRunning = $false; if ($Req.keep_running) { $keepRunning = [bool]$Req.keep_running }
     $stepEnv = Get-SvcReqEnv $Req
-    $inFile = Join-Path $SvcDir 'empty.in'
-    foreach ($f in @($outFile, $errFile)) { if ($f -and (Test-Path $f)) { Remove-Item $f -Force } }
+    foreach ($f in @($outFile, $errFile)) { if ($f -and (Test-Path -LiteralPath $f)) { Remove-Item -LiteralPath $f -Force } }
+    # its input: empty, and its own, since a program left running holds the file
+    $inFile = Join-Path $SvcDir ([Guid]::NewGuid().ToString('N') + '.in')
     [System.IO.File]::WriteAllText($inFile, '')
 
     $resolved = Resolve-SvcLaunch $path $userArgs
     $file = $resolved[0]; $argLine = $resolved[1]
-
-    # run as another user (not logged on): SYSTEM logs that account on and starts the program
-    # with its token; output still captured. No desktop.
-    if ($runUser) {
-        return (Invoke-SvcRunAs $file $argLine $cwd $outFile $errFile $runUser $runPass $runDomain $timeout $keepRunning $stepEnv)
-    }
-
-    $sp = @{ FilePath = $file; PassThru = $true; NoNewWindow = $true;
-             RedirectStandardOutput = $outFile; RedirectStandardError = $errFile; RedirectStandardInput = $inFile }
-    if ($cwd -and (Test-Path -LiteralPath $cwd)) { $sp['WorkingDirectory'] = $cwd }
-    if ($argLine) { $sp['ArgumentList'] = $argLine }
     $t0 = [DateTime]::Now
-    $oldEnv = Set-SvcEnv $stepEnv
-    try { $proc = Start-Process @sp } finally { Restore-SvcEnv $oldEnv }
-    try { $null = $proc.Handle } catch { }
-    $deadline = $t0.AddSeconds([Math]::Max(5, $timeout))
-    $timedOut = $false
-    while (-not $proc.HasExited) {
-        if ([DateTime]::Now -ge $deadline) { $timedOut = $true; break }
-        Start-Sleep -Milliseconds 250
-    }
-    if ($timedOut) {
-        if ($keepRunning) {
-            return @{ ok = $true; running = $true; secs = [Math]::Round(([DateTime]::Now - $t0).TotalSeconds, 1) }
+    $e = @{ req = ''; t0 = $t0; deadline = $t0.AddSeconds([Math]::Max(5, $timeout)); keep = $keepRunning; stop = $false; stdin = $inFile; proc = $null; h = $null }
+    try {
+        if ($runUser) {
+            # as another user (not logged on): SYSTEM logs that account on and starts the program
+            # with its token; output still captured. No desktop.
+            $e.h = Start-SvcRunAs $file $argLine $cwd $outFile $errFile $inFile $runUser $runPass $runDomain $stepEnv
+        } else {
+            $sp = @{ FilePath = $file; PassThru = $true; NoNewWindow = $true;
+                     RedirectStandardOutput = $outFile; RedirectStandardError = $errFile; RedirectStandardInput = $inFile }
+            if ($cwd -and (Test-Path -LiteralPath $cwd)) { $sp['WorkingDirectory'] = $cwd }
+            if ($argLine) { $sp['ArgumentList'] = $argLine }
+            $oldEnv = Set-SvcEnv $stepEnv
+            try { $e.proc = Start-Process @sp } finally { Restore-SvcEnv $oldEnv }
+            try { $null = $e.proc.Handle } catch { }
         }
-        try { & taskkill.exe /T /F /PID $proc.Id 2>&1 | Out-Null } catch { }
-        try { if (-not $proc.HasExited) { $proc.Kill() } } catch { }
-        return @{ ok = $true; timed_out = $true; secs = [Math]::Round(([DateTime]::Now - $t0).TotalSeconds, 1) }
+    } catch {
+        Remove-Item -LiteralPath $inFile -Force -ErrorAction SilentlyContinue
+        throw
     }
-    $code = -1
-    try { $proc.WaitForExit(); $code = $proc.ExitCode } catch { }
-    return @{ ok = $true; exit = $code; secs = [Math]::Round(([DateTime]::Now - $t0).TotalSeconds, 1) }
+    return $e
+}
+
+# Has the program of $E ended?
+function Test-SvcRunEnded($E) {
+    if ($E.proc -ne $null) { return [bool]$E.proc.HasExited }
+    return [WtlRunAs]::Ended($E.h)
+}
+
+# The answer to the request of $E once its program has ended, $null before. One past its time, or
+# asked to stop, is stopped with all it started; one past its time that may go on is left running.
+function Get-SvcRunEnd($E) {
+    $over = Test-SvcRunEnded $E
+    $late = [DateTime]::Now -ge $E.deadline
+    if (-not $over -and -not $E.stop -and -not $late) { return $null }
+    $res = @{ ok = $true; secs = [Math]::Round(([DateTime]::Now - $E.t0).TotalSeconds, 1) }
+    if ($over) {
+        $code = -1
+        if ($E.proc -ne $null) { try { $E.proc.WaitForExit(); $code = $E.proc.ExitCode } catch { } } else { $code = [WtlRunAs]::ExitCode($E.h) }
+        $res['exit'] = $code
+    } elseif ($late -and $E.keep -and -not $E.stop) {
+        $res['running'] = $true
+    } else {
+        $id = 0; if ($E.proc -ne $null) { $id = $E.proc.Id } else { $id = $E.h[1] }
+        try { & taskkill.exe /T /F /PID $id 2>&1 | Out-Null } catch { }
+        try { if ($E.proc -ne $null -and -not $E.proc.HasExited) { $E.proc.Kill() } } catch { }
+        if ($E.stop) { $res['stopped'] = $true } else { $res['timed_out'] = $true }
+    }
+    if ($E.h -ne $null) { [WtlRunAs]::Close($E.h, $over) }
+    # one left running holds it; the next worker on this queue clears it away
+    Remove-Item -LiteralPath $E.stdin -Force -ErrorAction SilentlyContinue
+    return $res
 }
 
 # Start a program as another user from SYSTEM: LogonUser + CreateProcessAsUser (what services
@@ -237,12 +277,11 @@ public static class WtlRunAs {
         return Marshal.StringToHGlobalUni(sb.ToString());
     }
 
-    // Run CMDLINE as DOMAIN\USER (DOMAIN "." = a local account), with EXTRAENV ("NAME=value")
-    // added to the user's environment. Returns { state, code, pid }:
-    // state 0 = exited with code, 1 = still running after timeoutMs (left running; the caller
-    // stops it or keeps it).
-    public static long[] Run(string user, string domain, string password, string cmdline, string cwd,
-                             string outPath, string errPath, string inPath, int timeoutMs, string[] extraEnv) {
+    // Start CMDLINE as DOMAIN\USER (DOMAIN "." = a local account), with EXTRAENV ("NAME=value")
+    // added to the user's environment. Returns { process, pid, token, profile } (profile 0: none
+    // loaded), which Ended, ExitCode and at last Close take.
+    public static long[] Start(string user, string domain, string password, string cmdline, string cwd,
+                               string outPath, string errPath, string inPath, string[] extraEnv) {
         IntPtr token;
         // an interactive logon gives the usual user token; batch, then network, where the user
         // may not log on interactively (e.g. a plain domain user on a DC)
@@ -275,28 +314,33 @@ public static class WtlRunAs {
             if (merged != IntPtr.Zero) Marshal.FreeHGlobal(merged);
         }
         CloseHandle(pi.hThread);
-        long state = 1, code = 0;
-        if (WaitForSingleObject(pi.hProcess, (uint)Math.Max(0, timeoutMs)) == 0) {
-            uint c;
-            GetExitCodeProcess(pi.hProcess, out c);
-            state = 0; code = (int)c;
-        }
-        CloseHandle(pi.hProcess);
-        if (state == 0 && profLoaded) UnloadUserProfile(token, prof.hProfile);
-        CloseHandle(token);
-        return new long[] { state, code, pi.dwProcessId };
+        return new long[] { pi.hProcess.ToInt64(), pi.dwProcessId, token.ToInt64(), profLoaded ? prof.hProfile.ToInt64() : 0 };
+    }
+
+    public static bool Ended(long[] h) { return WaitForSingleObject(new IntPtr(h[0]), 0) == 0; }
+
+    public static int ExitCode(long[] h) {
+        uint c;
+        GetExitCodeProcess(new IntPtr(h[0]), out c);
+        return (int)c;
+    }
+
+    // Done with it. The profile of a program that ENDED is unloaded; one still running uses it.
+    public static void Close(long[] h, bool ended) {
+        CloseHandle(new IntPtr(h[0]));
+        if (ended && h[3] != 0) UnloadUserProfile(new IntPtr(h[2]), new IntPtr(h[3]));
+        CloseHandle(new IntPtr(h[2]));
     }
 }
 '@
 
-# Run a program as another lab user (not the logged-on one): a domain user in an AD lab
-# ($Domain = the NetBIOS name), a local user in a workgroup lab ($Domain = '.').
-function Invoke-SvcRunAs([string]$File, [string]$ArgLine, [string]$Cwd, [string]$OutFile, [string]$ErrFile,
-                         [string]$User, [string]$Pass, [string]$Domain, [int]$Timeout, [bool]$KeepRunning, $StepEnv = @{}) {
+# Start a program as another lab user (not the logged-on one): a domain user in an AD lab
+# ($Domain = the NetBIOS name), a local user in a workgroup lab ($Domain = '.'). Returns what
+# WtlRunAs.Start does.
+function Start-SvcRunAs([string]$File, [string]$ArgLine, [string]$Cwd, [string]$OutFile, [string]$ErrFile, [string]$InFile,
+                        [string]$User, [string]$Pass, [string]$Domain, $StepEnv = @{}) {
     if (-not ('WtlRunAs' -as [type])) { Add-Type -TypeDefinition $SvcRunAsSource }
     if (-not $Domain) { $Domain = '.' }
-    $inFile = Join-Path $SvcDir 'empty.in'
-    if (-not (Test-Path -LiteralPath $inFile)) { [System.IO.File]::WriteAllText($inFile, '') }
     $cmdline = '"' + $File + '"'
     if ($File -notmatch '\\') {
         # a bare program name (powershell.exe, msiexec.exe): CreateProcess finds it on the PATH
@@ -305,19 +349,11 @@ function Invoke-SvcRunAs([string]$File, [string]$ArgLine, [string]$Cwd, [string]
     if ($ArgLine) { $cmdline += ' ' + $ArgLine }
     $wd = $null
     if ($Cwd -and (Test-Path -LiteralPath $Cwd)) { $wd = $Cwd }
-    $t0 = [DateTime]::Now
-    $r = $null
     [string[]]$extra = @($StepEnv.Keys | ForEach-Object { [string]$_ + '=' + [string]$StepEnv[$_] })
-    try { $r = [WtlRunAs]::Run($User, $Domain, $Pass, $cmdline, $wd, $OutFile, $ErrFile, $inFile, [Math]::Max(5, $Timeout) * 1000, $extra) } catch {
-        return @{ ok = $false; error = "run as ${Domain}\${User} failed: $($_.Exception.Message)" }
+    try { $h = [WtlRunAs]::Start($User, $Domain, $Pass, $cmdline, $wd, $OutFile, $ErrFile, $InFile, $extra) } catch {
+        throw "run as ${Domain}\${User} failed: $($_.Exception.Message)"
     }
-    $secs = [Math]::Round(([DateTime]::Now - $t0).TotalSeconds, 1)
-    if ($r[0] -eq 1) {
-        if ($KeepRunning) { return @{ ok = $true; running = $true; secs = $secs } }
-        try { & taskkill.exe /T /F /PID $r[2] 2>&1 | Out-Null } catch { }
-        return @{ ok = $true; timed_out = $true; secs = $secs }
-    }
-    return @{ ok = $true; exit = [int]$r[1]; secs = $secs }
+    return , $h
 }
 
 # The domain's secure channel verified, and reset while it is not up, for up to 2 min. A member
@@ -342,22 +378,51 @@ function Invoke-Request($ReqPath) {
         $req = [System.IO.File]::ReadAllText($ReqPath) | ConvertFrom-Json
         switch ([string]$req.action) {
             'mount' { $t = Set-MountLetter ([string]$req.letter) ([string]$req.reserved); $res = @{ ok = $true; letter = $t } }
-            'run'   { $res = Invoke-SvcRun $req }
+            'run' {
+                # gone before its program starts: one that restarts the machine is not run again
+                # when the worker is back
+                Remove-Item -LiteralPath $ReqPath -Force -ErrorAction SilentlyContinue
+                $e = Start-SvcRun $req
+                $e.req = $ReqPath
+                $script:Going += $e
+                Write-SvcLog "started $(Split-Path -Leaf $ReqPath)"
+                return
+            }
+            'stop' {
+                $on = @($script:Going | Where-Object { (Split-Path -Leaf $_.req) -eq ([string]$req.id + '.req.json') })
+                foreach ($e in $on) { $e.stop = $true }
+                $res = @{ ok = ($on.Count -gt 0); error = 'it does not run' }
+            }
+            'hello' { $res = @{ ok = $true } }
             'secure-channel' { $res = Invoke-SvcSecureChannel ([string]$req.domain) }
             default { $res = @{ ok = $false; error = "unknown action '$($req.action)'" } }
         }
     } catch {
         $res = @{ ok = $false; error = $_.Exception.Message }
     }
+    Write-SvcAnswer $ReqPath $res
+}
+
+function Write-SvcAnswer([string]$ReqPath, $Res) {
     $resPath = $ReqPath -replace '\.req\.json$', '.res.json'
     try {
         # written under another name and renamed: lab.ps1 never reads half an answer
-        [System.IO.File]::WriteAllText($resPath + '.tmp', ($res | ConvertTo-Json -Compress))
+        [System.IO.File]::WriteAllText($resPath + '.tmp', ($Res | ConvertTo-Json -Compress))
         [System.IO.File]::Delete($resPath)
         [System.IO.File]::Move($resPath + '.tmp', $resPath)
     } catch { Write-SvcLog "write result failed: $($_.Exception.Message)" }
-    try { Remove-Item -LiteralPath $ReqPath -Force } catch { }
-    Write-SvcLog "handled $(Split-Path -Leaf $ReqPath) -> ok=$($res.ok)"
+    try { if (Test-Path -LiteralPath $ReqPath) { Remove-Item -LiteralPath $ReqPath -Force } } catch { }
+    Write-SvcLog "handled $(Split-Path -Leaf $ReqPath) -> ok=$($Res.ok)"
+}
+
+# Answer the requests whose programs have ended, or have had their time.
+function Update-SvcRuns {
+    foreach ($e in @($script:Going)) {
+        try { $res = Get-SvcRunEnd $e } catch { $res = @{ ok = $false; error = $_.Exception.Message } }
+        if ($res -eq $null) { continue }
+        $script:Going = @($script:Going | Where-Object { $_.req -ne $e.req })
+        Write-SvcAnswer $e.req $res
+    }
 }
 
 # ---- the report channel for machines without COM1 (Windows on Arm) ---------------------------
@@ -367,7 +432,8 @@ function Invoke-Request($ReqPath) {
 $ChanDir = 'C:\WTL\chan'
 $script:Chan = $null
 $script:HasCom1 = $true
-try { $script:HasCom1 = @([System.IO.Ports.SerialPort]::GetPortNames()) -contains 'COM1' } catch { }
+# one started beside the baked worker (-Queue) leaves the channel to it
+if ($SvcDir -eq 'C:\WTL\svc') { try { $script:HasCom1 = @([System.IO.Ports.SerialPort]::GetPortNames()) -contains 'COM1' } catch { } }
 
 function Open-SvcChannel {
     if (-not ('WtlNative.SvcChan' -as [type])) {
@@ -399,11 +465,16 @@ function Send-SvcSpool {
     }
 }
 
-# single instance
-$mutex = New-Object System.Threading.Mutex($false, 'Global\WTL-Svc')
+# single instance on its queue
+$mutexName = 'Global\WTL-Svc'
+if ($SvcDir -ne 'C:\WTL\svc') { $mutexName += '-' + (Split-Path -Leaf $SvcDir) }
+$mutex = New-Object System.Threading.Mutex($false, $mutexName)
 try { if (-not $mutex.WaitOne(0)) { exit 0 } } catch [System.Threading.AbandonedMutexException] { }
 
 if (-not (Test-Path $SvcDir)) { New-Item -ItemType Directory -Path $SvcDir -Force | Out-Null }
+# which labsvc.ps1 serves this queue, for lab.ps1 to hold against the one it came with
+try { [System.IO.File]::WriteAllText((Join-Path $SvcDir 'worker.ps1'), [System.IO.File]::ReadAllText($MyInvocation.MyCommand.Path)) } catch { }
+Get-ChildItem -LiteralPath $SvcDir -Filter '*.in' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 if (-not $script:HasCom1 -and -not (Test-Path $ChanDir)) {
     New-Item -ItemType Directory -Path $ChanDir -Force | Out-Null
     # the lab user writes its lines here (C:\WTL already grants Users modify)
@@ -413,7 +484,12 @@ while ($true) {
     try {
         if (-not $script:HasCom1) { Send-SvcSpool }
         $reqs = Get-ChildItem -LiteralPath $SvcDir -Filter '*.req.json' -ErrorAction SilentlyContinue | Sort-Object Name
-        foreach ($r in $reqs) { Invoke-Request $r.FullName }
+        foreach ($r in $reqs) {
+            # one that could not be deleted when its program started
+            if (@($script:Going | Where-Object { $_.req -eq $r.FullName }).Count) { continue }
+            Invoke-Request $r.FullName
+        }
+        Update-SvcRuns
     } catch { Write-SvcLog "loop error: $($_.Exception.Message)" }
     # the report spool needs a short tick; requests are fine with it too
     Start-Sleep -Milliseconds 200

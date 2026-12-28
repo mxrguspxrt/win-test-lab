@@ -680,7 +680,10 @@ function Invoke-LabSvcStep($Req, [int]$TimeoutS, $So, $Se) {
 # program still running at the deadline is left running and counts as "running".
 function Invoke-LabStepForeground([int]$N, [string]$Path, [string]$ArgsLine, [string]$Cwd, $Out, $Err, [int]$TimeoutS, [bool]$Keep) {
     $runDir = 'C:\WTL\run'
-    $inF = Join-Path $runDir 'empty.in'
+    # its input: empty, and its own, since a program left running holds the file. Those of programs
+    # that ended are cleared away here.
+    Get-ChildItem -LiteralPath $runDir -Filter '*.in' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    $inF = Join-Path $runDir ([Guid]::NewGuid().ToString('N') + '.in')
     foreach ($f in @($Out.path, $Err.path)) { if (Test-Path $f) { Remove-Item $f -Force } }
     [System.IO.File]::WriteAllText($inF, '')
     $ext = [System.IO.Path]::GetExtension($Path).ToLowerInvariant()

@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 mod exec;
 pub mod ops;
 mod testrec;
-pub use exec::{win_quote, ExecReq, EXIT_CANCELLED, EXIT_ERROR, EXIT_LAUNCH, EXIT_TIMEOUT};
+pub use exec::{script_name, win_quote, ExecReq, EXIT_CANCELLED, EXIT_ERROR, EXIT_LAUNCH, EXIT_TIMEOUT};
 
 /// Administratively-scoped IPv4 multicast group for the lab LAN (239.0.0.0/8 is site-local
 /// and never routed off the host). Labs are isolated by their unique `lan_port`, not the group.
@@ -817,7 +817,13 @@ impl MultiLab {
     }
 
     fn qmp(&self, vm: &str) -> Option<Qmp> {
-        Qmp::connect(&self.qmp_addr(vm), Duration::from_secs(10)).ok()
+        self.qmp_within(vm, 10).ok()
+    }
+    /// The machine's monitor, every answer of which may take SECS (`WTL_TEST_QMP_TIMEOUT` caps
+    /// it in tests).
+    fn qmp_within(&self, vm: &str, secs: u64) -> Result<Qmp> {
+        let cap = std::env::var("WTL_TEST_QMP_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(secs);
+        Qmp::connect(&self.qmp_addr(vm), Duration::from_secs(secs.min(cap))).with_context(|| format!("cannot reach {}'s QEMU monitor", vm))
     }
     fn vm_status(&self, vm: &str) -> String {
         self.qmp(vm).and_then(|mut q| q.status().ok()).unwrap_or_default()
@@ -872,46 +878,38 @@ impl MultiLab {
 
     // ---------------------------------------------------------------- stop / restore / status
 
-    fn stop_vms(&self, hard: bool) -> Result<()> {
-        // members first, DC last (so the DC is still up while members log off)
+    /// Cut every machine's power, the members' first and the DC's last: QMP `quit`, else a
+    /// signal. One that heard it has a minute to write what it holds; one whose monitor is
+    /// silent hangs, and has 5 s. Then it is killed.
+    fn stop_vms(&self) -> Result<()> {
         let mut order = self.vm_names();
         order.sort_by_key(|n| if self.vm(n).role == Role::Dc { 1 } else { 0 });
+        let mut going = Vec::new();
         for vm in &order {
-            let Some(pid) = self.vm_pid(vm) else {
-                let _ = std::fs::remove_file(self.st(&format!("{}.pid", vm)));
-                continue;
-            };
-            if hard {
-                if !self.qmp_quit(vm) && self.is_ours(vm, pid) {
-                    sys::terminate(pid);
+            let Some(pid) = self.vm_pid(vm) else { continue };
+            let heard = self.qmp_quit(vm);
+            if !heard && self.is_ours(vm, pid) {
+                sys::terminate(pid);
+            }
+            going.push((vm, pid, Instant::now() + Duration::from_secs(if heard { 60 } else { 5 })));
+        }
+        for (vm, pid, until) in going {
+            while self.is_ours(vm, pid) && Instant::now() < until {
+                self.nap(0.2)?;
+            }
+            if self.is_ours(vm, pid) {
+                warn(&format!("{}'s QEMU does not stop, killing it", vm));
+                sys::kill_hard(pid);
+                let end = Instant::now() + Duration::from_secs(10);
+                while self.is_ours(vm, pid) && Instant::now() < end {
+                    self.nap(0.1)?;
                 }
-            } else {
-                self.qmp_cmd(vm, "system_powerdown");
+                if self.is_ours(vm, pid) {
+                    bail!("{}'s QEMU (pid {}) could not be killed", vm, pid);
+                }
             }
         }
         for vm in &order {
-            let Some(pid) = self.vm_pid(vm) else {
-                let _ = std::fs::remove_file(self.st(&format!("{}.pid", vm)));
-                continue;
-            };
-            let mut i = 0;
-            let limit = 900 * self.slow(vm);
-            while self.is_ours(vm, pid) && i < limit {
-                if self.vm_status(vm) == "shutdown" {
-                    break;
-                }
-                self.nap(0.2)?;
-                i += 1;
-            }
-            if self.is_ours(vm, pid) {
-                if i >= limit {
-                    warn(&format!("{} did not power off in {} min, stopping it hard", vm, 3 * self.slow(vm)));
-                }
-                if !self.qmp_quit(vm) && self.is_ours(vm, pid) {
-                    sys::kill_hard(pid);
-                }
-                self.nap(1.0)?;
-            }
             let _ = std::fs::remove_file(self.st(&format!("{}.pid", vm)));
         }
         // every VM is off: the lab's LAN hub (WTL_LAN=hub) has nobody left to serve
@@ -920,7 +918,7 @@ impl MultiLab {
     }
 
     fn restore(&self) -> Result<()> {
-        self.stop_vms(true)?;
+        self.stop_vms()?;
         for vm in self.vm_names() {
             let _ = std::fs::remove_file(self.run_disk(&vm));
         }
@@ -932,31 +930,23 @@ impl MultiLab {
             return Ok(true);
         };
         self.qmp_cmd(vm, "system_powerdown");
-        let mut i = 0;
-        let (limit, again) = (1800 * self.slow(vm), 300 * self.slow(vm));
-        while self.is_ours(vm, pid) && i < limit {
-            if self.vm_status(vm) == "shutdown" {
-                break;
+        // six minutes by the clock, asked again after one (longer emulated): a round is as long
+        // as the monitor takes to answer
+        let slow = self.slow(vm) as u64;
+        let (limit, again) = (Duration::from_secs(360 * slow), Duration::from_secs(60 * slow));
+        let (t0, mut asked) = (Instant::now(), false);
+        while self.is_ours(vm, pid) && self.vm_status(vm) != "shutdown" {
+            if t0.elapsed() >= limit {
+                return Ok(!self.is_ours(vm, pid));
             }
-            if i == again {
+            if !asked && t0.elapsed() >= again {
                 self.qmp_cmd(vm, "system_powerdown");
+                asked = true;
             }
             self.nap(0.2)?;
-            i += 1;
         }
-        if !self.is_ours(vm, pid) {
-            return Ok(true);
-        }
-        if self.vm_status(vm) != "shutdown" && i >= limit {
-            return Ok(false);
-        }
-        if !self.qmp_quit(vm) && self.is_ours(vm, pid) {
-            sys::terminate(pid);
-        }
-        let mut j = 0;
-        while self.is_ours(vm, pid) && j < 50 {
-            self.nap(0.2)?;
-            j += 1;
+        if self.is_ours(vm, pid) {
+            self.end_qemu(vm, pid);
         }
         Ok(true)
     }
@@ -1892,7 +1882,7 @@ impl MultiLab {
         let Ok(rd) = std::fs::read_dir(&self.state) else { return };
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
-            let disc = n.ends_with(".iso") || n.ends_with(".exec.json");
+            let disc = [".iso", ".exec.json", ".exec.lock", ".exec.busy"].iter().any(|e| n.ends_with(e));
             if disc && names.iter().any(|vm| n.starts_with(&format!("mount-{}-", vm)) || n.starts_with(&format!("{}.exec", vm))) {
                 let _ = std::fs::remove_file(e.path());
             }

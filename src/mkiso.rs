@@ -377,8 +377,21 @@ impl Tree {
         out
     }
 
+    /// MARK: 16 characters of this image alone, in the application's part. Windows tells one disc
+    /// from another by a checksum of this descriptor, and reads a new disc whose checksum is the
+    /// last one's from its memory of that: the dates below count whole seconds.
     #[allow(clippy::too_many_arguments)]
-    fn volume_descriptor(&self, joliet: bool, volid: &str, vol_sectors: u32, pt_size: u32, l_lba: u32, m_lba: u32, now: i64) -> Vec<u8> {
+    fn volume_descriptor(
+        &self,
+        joliet: bool,
+        volid: &str,
+        vol_sectors: u32,
+        pt_size: u32,
+        l_lba: u32,
+        m_lba: u32,
+        now: i64,
+        mark: &str,
+    ) -> Vec<u8> {
         let tree = if joliet { JOL } else { ISO };
         let pad: &dyn Fn(&str, usize) -> Vec<u8> = if joliet { &pad_j } else { &pad_a };
         let mut b = vec![0u8; SECTOR as usize];
@@ -415,6 +428,7 @@ impl Tree {
         b[847..864].copy_from_slice(DT17_ZERO);
         b[864..881].copy_from_slice(DT17_ZERO);
         b[881] = 1;
+        b[884..900].copy_from_slice(mark.as_bytes());
         b
     }
 }
@@ -523,8 +537,11 @@ fn write_image(
     let mut o = BufWriter::with_capacity(1 << 20, f);
     let put = |o: &mut BufWriter<File>, data: &[u8]| o.write_all(data).with_context(werr);
     put(&mut o, &vec![0u8; 16 * SECTOR as usize])?;
-    put(&mut o, &t.volume_descriptor(false, volid, total as u32, pt_size[ISO] as u32, pt_lba[ISO].0 as u32, pt_lba[ISO].1 as u32, now))?;
-    put(&mut o, &t.volume_descriptor(true, volid, total as u32, pt_size[JOL] as u32, pt_lba[JOL].0 as u32, pt_lba[JOL].1 as u32, now))?;
+    let mark = crate::envs::random_hex(16);
+    for tree in [ISO, JOL] {
+        let (l, m) = (pt_lba[tree].0 as u32, pt_lba[tree].1 as u32);
+        put(&mut o, &t.volume_descriptor(tree == JOL, volid, total as u32, pt_size[tree] as u32, l, m, now, &mark))?;
+    }
     let mut term = vec![0u8; SECTOR as usize];
     term[0] = 255;
     term[1..6].copy_from_slice(b"CD001");
@@ -719,6 +736,27 @@ mod tests {
             names,
             vec!["A_B.TXT", "A_B~1.TXT", "BIG.DAT", "EMPTY.BIN", "LAB/LAB.JSON", "LAB/SUB_DIR/SOME_LONG_FILE_NAME_WITH_S.TXT", "_HIDDEN"]
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Windows' serial number of a disc: the descriptor's bytes added up in four lanes. Two
+    /// discs made of the same files in the same second have different ones.
+    #[test]
+    fn no_two_discs_look_alike() {
+        let d = tmpdir("two");
+        let src = d.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.json"), b"{}").unwrap();
+        let serial = |n: usize, sector: usize| {
+            let out = d.join(format!("{}.iso", n));
+            make_iso(&src, &out, "WTLEXEC").unwrap();
+            let b = std::fs::read(&out).unwrap();
+            b[sector * 2048..(sector + 1) * 2048].chunks(4).fold([0u8; 4], |s, c| std::array::from_fn(|i| s[i].wrapping_add(c[i])))
+        };
+        for sector in [16, 17] {
+            let all: std::collections::HashSet<[u8; 4]> = (0..20).map(|n| serial(n, sector)).collect();
+            assert!(all.len() >= 19, "{} of 20 discs differ", all.len());
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

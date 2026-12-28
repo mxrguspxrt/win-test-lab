@@ -164,10 +164,12 @@ wtl test --config smoke.json --reset                              # or: wtl star
 wtl exec --lab single-win11 --run X:/smoke.exe --args "--fast"    # X: refreshed, then smoke.exe runs
 wtl exec --lab single-win11 --run X:/extra.ps1
 wtl exec --lab school --on CL1 --as system --run ipconfig --args /all
+wtl exec --lab school --on CL1 --powershell 'Get-Service WinRM | Select-Object Status'
 ```
 
 ```
-wtl exec --lab LAB [--on MACHINE] --run PROGRAM [--args "ARGS"] [--as logon|system|USER] [--timeout 10m] [--no-refresh]
+wtl exec --lab LAB [--on MACHINE] --run PROGRAM [--args "ARGS"] [--as logon|system|USER] [--timeout 10m] [--no-refresh] [--results DIR]
+wtl exec --lab LAB [--on MACHINE] --powershell TEXT | --powershell-file FILE [the same options]
 ```
 
 - `--lab` is a lab or a thin copy; `--config FILE` is the lab a run file names, and gives the
@@ -188,9 +190,17 @@ wtl exec --lab LAB [--on MACHINE] --run PROGRAM [--args "ARGS"] [--as logon|syst
 
 - `--args` is one string, the same as a step's `args`, and `wtl` does not change it. `cmd.exe`
   interprets `%`, `&`, `|`, `^` and quotes in it (for `.bat`, `.cmd` and built-ins). For
-  anything with nested quotes, put the command in a script on a mounted folder and run that.
+  anything with nested quotes, use `--powershell` or `--powershell-file`.
+- `--powershell` runs the PowerShell you give it, any number of lines; `--powershell-file` a
+  script from this computer, which need not be on a mounted folder. It starts in the root of the
+  first mounted drive and stops at its first error (exit 1); without one, its exit code is that
+  of the last program it ran.
+- Commands run side by side, also on one machine. Only one whose mounted folder changed waits,
+  until no other command runs on that machine, since those may be reading the old files
+  (`--no-refresh` runs it at once, with the old files).
 - The command's stdout and stderr go to `wtl`'s, and are kept with its exit code in the lab's
-  `runs/exec/<id>/` (`stdout.txt`, `stderr.txt`, `result.json`; the last 20). `wtl exec` exits
+  `runs/exec/<id>/` (`stdout.txt`, `stderr.txt`, `result.json`; the last 20), or in the folder
+  `--results` names. `wtl exec` exits
   with the command's exit code: 124 means it was still running at `--timeout` and was stopped,
   125 that `wtl exec` itself failed (e.g. the lab is not running), 127 that the command could
   not be started, 130 that it was stopped with Ctrl-C. Linux and macOS pass on only 0-255, so

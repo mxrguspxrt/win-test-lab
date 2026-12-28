@@ -163,8 +163,10 @@ scratch; `runs/jobs/<id>/` the job records). `wtl home` shows where each one is.
   `wtl test` uses it, except what the build bakes in (rename, promotion, users, join,
   autologon, the `WTL-Svc` task): for those, `wtl rebuild --lab <lab>` (it builds again) and
   test again.
-- `guest/labsvc.ps1`: copied into the saved state, so `wtl rebuild --lab <lab>`. Labs built
-  before keep their old worker: what lab.ps1 asks of it must keep working with every version
+- `guest/labsvc.ps1`: copied into the saved state, so `wtl rebuild --lab <lab>`. A lab built
+  before has its old worker start the control disc's one, once a boot (`Use-LabWorker` in
+  lab.ps1), before steps and commands; test that on such a lab too. If that fails the old worker
+  serves on, and a rename always asks it: what lab.ps1 asks must keep working with every version
   (an older worker ignores a request's `env` and `reserved`, and may take a clashing letter
   away from a wtl disc, where this one moves a `WTL...` disc - an earlier mount, `WTLEXEC`,
   `WTL_LAB` - to a free letter that is none of the run's).
@@ -204,8 +206,11 @@ The fake suite has hooks for what a real VM cannot do on demand. In `wtl`:
 the file there and waits, up to 2 min, until it is deleted; the point is `image:ready` or
 `image:rescanned`),
 `WTL_TEST_FREE_BYTES` (free disk space), `WTL_TEST_NOW` (the clock, for expiry),
-`WTL_TEST_STOP_TIMEOUT` (how long `stop` waits), `WTL_TEST_FAST` (no settle sleeps). In the
-environment of the fake QEMU and qemu-img: `FAKE_IGNORE_POWERDOWN=<vm>`,
+`WTL_TEST_STOP_TIMEOUT` (how long `stop` waits), `WTL_TEST_QMP_TIMEOUT` (how long QEMU's monitor
+may take, in seconds), `WTL_TEST_FAST` (no settle sleeps). In the
+environment of the fake QEMU and qemu-img: `FAKE_IGNORE_POWERDOWN=<vm>`, `FAKE_HANG=<file>` (once
+the file is there, QEMU hangs: no answer, no end on SIGTERM), `FAKE_OLD_EXEC` (the guest of an
+older wtl: one `wtl exec` at a time),
 `FAKE_IMG_FAIL=<subcommand>[,...]`, `FAKE_IMG_SLEEP=<subcommand>:<ms>`,
 `FAKE_LICENSE_MINUTES=<n>` (an evaluation edition reports n minutes left after its ready
 event), `FAKE_LICENSE_DELAY_MS=<ms>` (its licensing query takes that long),

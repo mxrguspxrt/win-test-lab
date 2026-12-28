@@ -391,4 +391,30 @@
         c.code(&outs[i].1, 0);
     });
 
+    scenario(&mut cx, "a QEMU that hangs: a command says so, a reset kills it in seconds", &|cx, c, outs| {
+        let hang = cx.tmp.join("hang");
+        let _ = std::fs::remove_file(&hang);
+        let i = run(cx, outs, &["build", "--lab", "solo"], &[]);
+        c.code(&outs[i].1, 0);
+        let i = run(cx, outs, &["start", "--lab", "solo"], &[("FAKE_HANG", hang.to_str().unwrap())]);
+        c.code(&outs[i].1, 0);
+        c.ok(cx.live_fakes().len() == 1, format!("running VMs: {:?}", cx.live_fakes()));
+        std::fs::write(&hang, b"").unwrap();
+        let quick = [("WTL_TEST_QMP_TIMEOUT", "1")];
+        let i = run(cx, outs, &["exec", "--lab", "solo", "--run", "cmd.exe"], &quick);
+        c.code(&outs[i].1, 125);
+        c.has(&outs[i].1, "cannot reach WS1's QEMU monitor");
+        c.has(&outs[i].1, "QEMU's monitor did not answer within 1 s");
+        let t0 = Instant::now();
+        let i = run(cx, outs, &["reset", "--lab", "solo"], &quick);
+        c.code(&outs[i].1, 0);
+        if cfg!(unix) {
+            c.has(&outs[i].1, "WS1's QEMU does not stop, killing it");
+        }
+        c.has(&outs[i].1, "lab solo is back at its saved state (off)");
+        c.ok(t0.elapsed() < Duration::from_secs(30), format!("the reset took {:?}", t0.elapsed()));
+        c.ok(cx.live_fakes().is_empty(), format!("still running after reset: {:?}", cx.live_fakes()));
+        c.no_file(&cx.state("solo").join("WS1.pid"));
+        let _ = std::fs::remove_file(&hang);
+    });
 }

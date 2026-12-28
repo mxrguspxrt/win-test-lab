@@ -76,14 +76,22 @@ while ($true) {
 }
 '@
 
-# What stands in for Windows in the worker: a program that notes its run and exits 7.
+# What stands in for Windows in the worker: a program that notes its run and exits 7; long.cmd
+# runs until it is stopped. guest/2008 runs a program to its end, guest/ several side by side.
 $FakeRun = @'
 $script:HasCom1 = $true
+$script:Going = @()
 function Invoke-SvcRun($Req) {
     [System.IO.File]::AppendAllText("$Tmp/ran", 'x')
     $res = @{ ok = $true; exit = 7; secs = 0.1 }
     if ([string]$Req.path -eq 'large.cmd') { $res['error'] = $Large }
     return $res
+}
+function Start-SvcRun($Req) { return @{ req = ''; stop = $false; run = $Req } }
+function Get-SvcRunEnd($E) {
+    if ($E.stop) { return @{ ok = $true; stopped = $true; secs = 0.1 } }
+    if ([string]$E.run.path -eq 'long.cmd') { return $null }
+    return (Invoke-SvcRun $E.run)
 }
 
 '@
@@ -97,18 +105,20 @@ function Test-Queue([string]$Os) {
     . ([scriptblock]::Create((Get-GuestCode "$Root/$Os/lab.ps1") + $FastJson))
     # what lab.ps1's functions find in the script around them
     $script:LabSlow = 1; $SvcStartS = 20; $SvcReadS = 5; $script:SvcAnswered = $false; $script:Told = @()
+    $script:SvcOwn = $true; $script:ExecOn = @(); $LabTickChunks = 8
     function Send-LabPhase { }
     function Send-WtlEvent([string]$Name, $Pairs, [string]$Text) { if ($Name -eq 'LAB_EXEC_DONE') { $script:Told += "$Pairs $Text" } }
     function Get-LabRunEnv { return @{ LARGE = $Large } }
     function Resolve-LabRun { return @{ ok = $true; file = 'a.cmd'; cwd = '.'; argLine = '' } }
-    function Test-LabExecCancel { return $false }
 
     $worker = Start-Aside $StrictWorker
     $wrong = @(foreach ($n in 1..5) { $res = Invoke-SvcRequest @{ action = 'run'; path = 'a.cmd'; args = $Large } 20; if (-not $res.ok) { $res.error } })
     Test-That "$Os`: lab.ps1's request is whole when it appears" ($wrong.Count -eq 0) $wrong[0]
-    $exec = [bool](Get-Command Invoke-LabExec -ErrorAction SilentlyContinue)   # guest/2008 has no exec drive
+    $exec = [bool](Get-Command Start-LabExec -ErrorAction SilentlyContinue)   # guest/2008 has no exec drive
     if ($exec) {
-        foreach ($n in 1..5) { Invoke-LabExec @{ machine = 'PC1' } ([pscustomobject]@{ id = "$n"; as_ = 'system'; path = 'a.cmd'; timeout = 20 }) }
+        $cfg = @{ machine = 'PC1' }
+        foreach ($n in 1..5) { Start-LabExec $cfg ([pscustomobject]@{ id = "$n"; as_ = 'system'; path = 'a.cmd'; timeout = 20 }) }
+        while ($script:ExecOn.Count) { foreach ($e in @($script:ExecOn)) { Update-LabExec $cfg $e }; Start-Sleep -Milliseconds 1 }
         $wrong = @($script:Told | Where-Object { $_ -notmatch ' exit 7 ' })
         Test-That "$Os`: so is the request of wtl exec" ($script:Told.Count -eq 5 -and $wrong.Count -eq 0) "$($wrong[0])"
     }
@@ -147,6 +157,19 @@ function Test-Queue([string]$Os) {
     $until = [DateTime]::Now.AddSeconds(5)
     while (@(Get-ChildItem $SvcDir).Count -and [DateTime]::Now -lt $until) { Start-Sleep -Milliseconds 20 }
     Test-That "$Os`: nothing is left in the queue" (@(Get-ChildItem $SvcDir).Count -eq 0) "$(Get-ChildItem $SvcDir | Select-Object -First 1)"
+    if ($exec) {
+        $why = ''; $long = $null
+        try {
+            Write-SvcRequest "$SvcDir/long.req.json" @{ action = 'run'; path = 'long.cmd' }
+            if ((Invoke-SvcRequest @{ action = 'run'; path = 'a.cmd' } 20).exit -ne 7) { $why = 'the second did not run' }
+            if (Test-Path "$SvcDir/long.res.json") { $why = 'the first had ended' }
+            if (-not (Invoke-SvcRequest @{ action = 'stop'; id = 'long' } 20).ok) { $why = 'the first was not found' }
+            $until = [DateTime]::Now.AddSeconds(5)
+            while (-not (Test-Path "$SvcDir/long.res.json") -and [DateTime]::Now -lt $until) { Start-Sleep -Milliseconds 20 }
+            $long = Read-SvcResult "$SvcDir/long.res.json"
+        } catch { $why = $_.Exception.Message }
+        Test-That "$Os`: a program that runs on holds up no other, and stops when asked" (-not $why -and $long.stopped) $why
+    }
     Stop-Aside $worker
 
     $worker = Start-Aside $OldWorker
